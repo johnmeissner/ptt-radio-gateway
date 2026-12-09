@@ -28,6 +28,8 @@ VIEW_HOTSPOT = 5
 VIEW_USRP = 18
 
 # RADIO operations (docs/spec/debuglink.md 3.8): queued to the radio core as the UI sends them
+RADIO_OP_ZONE_POS = 2        # pos u16
+RADIO_OP_ZONE = 3            # index u16
 RADIO_OP_VFO = 4             # on u8
 RADIO_OP_VFO_SET = 5         # hz u32
 RADIO_OP_POWER = 7           # dir i8

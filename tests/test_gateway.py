@@ -28,7 +28,7 @@ import http.client  # noqa: E402
 import json  # noqa: E402
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
 
-from gateway import ax25, debuglink, usrp, ws  # noqa: E402
+from gateway import ax25, codeplug, debuglink, usrp, ws  # noqa: E402
 from gateway.config import Config  # noqa: E402
 from gateway.dsp import MESH_FRAME, MESH_RATE, Down, Up, frames_of, level_db, tone  # noqa: E402
 from gateway.gateway import Gateway, pack, unpack  # noqa: E402
@@ -245,7 +245,8 @@ class SimRadioServices:
                     body, ct, enc = gzip.compress(b"<html><body><h1>radio panel</h1></body></html>"), "text/html", "gzip"
                 elif self.path == "/status":
                     body, ct, enc = json.dumps({"state": "idle", "zone_name": "Home", "channel": "Simplex",
-                                                "channel_number": 3, "rx_hz": sim.freq, "mode": "fm"}).encode(), \
+                                                "channel_number": 3, "rx_hz": sim.freq, "mode": "fm", "zone": 0,
+                                                "pos": 0, "vfo": False, "codeplug": 1}).encode(), \
                         "application/json", None
                 elif self.path == "/keys.json":
                     body, ct, enc = b'{"ptt":21,"up":5}', "application/json", None
@@ -306,6 +307,52 @@ class SimRadioServices:
         self.kiss.bind(("127.0.0.1", 0))
         self.kiss.listen(4)
         threading.Thread(target=self._kiss_loop, daemon=True).start()
+        # TFTP: codeplug.bin
+        self.image = codeplug.build_image(
+            [{"number": 1, "name": "Simplex", "rx_hz": 146520000},
+             {"number": 2, "name": "Crivitz Rptr", "rx_hz": 444875000, "tx_hz": 449875000, "mode": "dmr",
+              "color_code": 3, "timeslot": 2, "contact": 1},
+             {"number": 3, "name": "NOAA", "rx_hz": 162550000},
+             {"number": 300, "name": "De Pere", "rx_hz": 443500000, "tx_hz": 448500000, "mode": "dmr",
+              "color_code": 1, "timeslot": 1, "contact": 2}],
+            [("Home", [1, 2, 7, 3]), ("Trunk", [300, 2])],
+            [("Statewide", 3100, "group"), ("Local 9", 9, "group")])
+        self.tftp_reads = 0
+        self.tftp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.tftp.bind(("127.0.0.1", 0))
+        threading.Thread(target=self._tftp_loop, daemon=True).start()
+
+    def _tftp_loop(self):
+        import struct as st
+        while True:
+            pkt, peer = self.tftp.recvfrom(1024)
+            if st.unpack(">H", pkt[:2])[0] != 1 or not pkt[2:].split(b"\0")[0].lower().endswith(b"codeplug.bin"):
+                self.tftp.sendto(st.pack(">HH", 5, 1) + b"not found\0", peer)
+                continue
+            self.tftp_reads += 1
+            threading.Thread(target=self._tftp_send, args=(peer,), daemon=True).start()
+
+    def _tftp_send(self, peer):
+        import struct as st
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(1)
+        data = self.image
+        block = 1
+        while True:
+            chunk = data[(block - 1) * 512:block * 512]
+            for _ in range(5):
+                s.sendto(st.pack(">HH", 3, block & 0xFFFF) + chunk, peer)
+                try:
+                    ack, _ = s.recvfrom(64)
+                    if st.unpack(">HH", ack[:4]) == (4, block & 0xFFFF):
+                        break
+                except socket.timeout:
+                    continue
+            else:
+                return
+            if len(chunk) < 512:
+                return
+            block += 1
 
     def _rig_loop(self):
         while True:
@@ -533,7 +580,8 @@ def main():
                        "RADIO_RIGCTL_PORT": str(svc.rig.getsockname()[1]),
                        "RADIO_KISS_PORT": str(svc.kiss.getsockname()[1]),
                        "WEB_LISTEN": f"127.0.0.1:{web_port}", "WEB_PASSWORD": "s3cret",
-                       "KISS_LISTEN": f"127.0.0.1:{kiss_port}"})
+                       "KISS_LISTEN": f"127.0.0.1:{kiss_port}",
+                       "RADIO_TFTP_PORT": str(svc.tftp.getsockname()[1])})
     os.environ.update({"MESH_KEY": MESH, "TALKGROUP_NAME": TG_NAME, "TALKGROUP_KEY": TG_KEY, "SERVERS": server,
                        "GATEWAY_NAME": "Radio Gateway", "LAN_DISCOVERY": "false", "UDP_PORT": "0",
                        "RADIO_LINK": "udp", "RADIO_IP": "127.0.0.1", "USRP_RADIO_PORT": str(radio.usrp_port),
@@ -798,6 +846,39 @@ def main():
             assert (debuglink.RADIO_OP_HOTSPOT_EXIT, b"") in radio.radio_ops
             assert not gw.hotspot["active"]
 
+        def web_codeplug_channels():
+            w = Web(web_port)
+            w.login("s3cret")
+            wait_for(lambda: w.get_json("/gateway/api/codeplug")["meta"]["state"] == "loaded", 20, "codeplug read by TFTP")
+            j = w.get_json("/gateway/api/codeplug")
+            zones = j["codeplug"]["zones"]
+            assert [z["name"] for z in zones] == ["Home", "Trunk"], zones
+            home = [(c["pos"], c["number"], c["name"]) for c in zones[0]["channels"]]
+            assert home == [(0, 1, "Simplex"), (1, 2, "Crivitz Rptr"), (2, 3, "NOAA")], home   # unused 7 skipped
+            rp = zones[0]["channels"][1]
+            assert rp["mode"] == "dmr" and rp["color_code"] == 3 and rp["timeslot"] == 2, rp
+            assert rp["contact"] == {"name": "Statewide", "id": 3100, "type": "group"}, rp
+            assert rp["rx_hz"] == 444875000 and rp["tx_hz"] == 449875000, rp
+            assert zones[1]["channels"][0]["name"] == "De Pere" and zones[1]["channels"][0]["contact"]["id"] == 9
+            assert j["current"] == {"zone": 0, "pos": 0, "vfo": False}, j["current"]
+            code, r = w.api("/gateway/api/radio", {"zone": 1, "pos": 1})
+            assert code == 200, r
+            wait_for(lambda: "select?zone=1&pos=1" in svc.ws_cmds, 3, "channel selection reached the radio")
+            # the radio's web control taken by another program: the debug link selects the channel instead
+            gw.web.hub.drop()
+            svc.ws_busy = True
+            ops0 = len(radio.radio_ops)
+            code, r = w.api("/gateway/api/radio", {"zone": 1, "pos": 0})
+            svc.ws_busy = False
+            assert code == 200 and r["via"] == "ok (debug link)", r
+            assert radio.radio_ops[ops0:] == [(debuglink.RADIO_OP_VFO, b"\x00"), (debuglink.RADIO_OP_ZONE, b"\x01\x00"),
+                                             (debuglink.RADIO_OP_ZONE_POS, b"\x00\x00")], radio.radio_ops[ops0:]
+            n = svc.tftp_reads
+            code, r = w.api("/gateway/api/radio", {"zone": -1, "pos": 0})
+            assert code == 400, r
+            w.get_json("/gateway/api/codeplug?reload=1")
+            wait_for(lambda: svc.tftp_reads == n + 1, 10, "codeplug read again on reload")
+
         def status():
             s = gw.status()
             assert s["name"] == "Radio Gateway" and s["talkgroup"] == TG_NAME, s
@@ -823,6 +904,7 @@ def main():
         check("web_rig_and_radio", web_rig_and_radio)
         check("web_tnc", web_tnc)
         check("web_dmr", web_dmr)
+        check("web_codeplug_channels", web_codeplug_channels)
         check("mmdvm_hotspot", mmdvm_hotspot)
         check("web_bridge_switch", web_bridge_switch)
     finally:

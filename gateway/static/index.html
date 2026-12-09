@@ -26,6 +26,8 @@ select,input[type=text],input[type=number]{background:var(--bg);color:var(--text
 table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:5px 6px;border-bottom:1px solid var(--line);font-size:13px}th{color:var(--mute);font-weight:500}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#59616b;margin-right:6px}.dot.on{background:var(--rx)}
 iframe{width:100%;height:760px;border:1px solid var(--line);border-radius:10px;background:#000}
+#cplist tr{cursor:pointer}#cplist tr:hover td{background:#1f252d}#cplist tr.cur td{background:#14304f}
+.zb.on{background:var(--acc);border-color:var(--acc);color:#fff}
 .msg{color:var(--warn);font-size:12px;margin-top:6px;min-height:1em}
 </style></head><body>
 <header><h1 id="title">Radio gateway</h1><span class="pill" id="ver"></span><a href="/logout">Sign out</a></header>
@@ -112,6 +114,18 @@ iframe{width:100%;height:760px;border:1px solid var(--line);border-radius:10px;b
     <button onclick="rig({mode:'FMN',passband:12500})">FM narrow</button><button onclick="rig({mode:'FM',passband:25000})">FM wide</button>
   </div>
   <div class="msg" id="rigmsg"></div>
+</section>
+
+<section class="wide">
+  <h2>Channels<span class="sp"></span><span id="cpst" style="text-transform:none;letter-spacing:0;font-size:12px"></span><button onclick="loadCp(true)">Reload codeplug</button></h2>
+  <div class="row" style="margin-top:0">
+    <div id="zones" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+    <input type="text" id="cpq" placeholder="Search channels" style="margin-left:auto;width:200px" aria-label="Search channels">
+  </div>
+  <div style="max-height:420px;overflow:auto;margin-top:10px;border:1px solid var(--line);border-radius:8px">
+    <table id="cptab"><thead><tr><th>#</th><th>Name</th><th>RX</th><th>TX</th><th>Mode</th><th>Talkgroup / tone</th><th>Power</th></tr></thead><tbody id="cplist"></tbody></table>
+  </div>
+  <div class="msg" id="cpmsg"></div>
 </section>
 
 <section class="wide">
@@ -207,6 +221,36 @@ async function radioStatus(){
     $('rstate').textContent=(j.state||'–')+(j.rssi_dbm!=null?` · ${j.rssi_dbm} dBm`:'');$('batt').textContent=j.battery_pct!=null?j.battery_pct+'%':(j.supply_mv?j.supply_mv/1000+' V':'–');
   }catch(e){['zone','chan','rfreq','rmode','rstate','batt'].forEach(i=>$(i).textContent='–')}
 }
+// ---- channels from the codeplug
+let cp=null,cpZone=null,cpCur={};
+function chRow(c,z){
+  const tg=c.mode==='dmr'?((c.contact?(c.contact.type==='private'?'Private ':'TG ')+c.contact.id+(c.contact.name?' · '+c.contact.name:''):'–')+` · CC${c.color_code} TS${c.timeslot}`):
+    [c.rx_tone&&('RX '+c.rx_tone),c.tx_tone&&('TX '+c.tx_tone),c.bw&&(c.bw+' kHz')].filter(Boolean).join(' · ');
+  const cur=cpCur.zone===z.index&&cpCur.pos===c.pos&&!cpCur.vfo;
+  return `<tr class="${cur?'cur':''}" data-z="${z.index}" data-p="${c.pos}" title="Select ${esc(c.name)}"><td>${c.number}</td><td>${esc(c.name)}${c.rx_only?' <span class="pill">RX only</span>':''}</td><td>${mhz(c.rx_hz)}</td><td>${c.tx_hz&&c.tx_hz!==c.rx_hz?mhz(c.tx_hz):''}</td><td>${c.mode.toUpperCase()}</td><td>${esc(tg)}</td><td>${esc(c.power)}</td></tr>`;
+}
+function renderCp(){
+  if(!cp||!cp.zones.length){$('zones').innerHTML='';$('cplist').innerHTML=`<tr><td colspan=7 style="color:var(--mute)">${cp?'No channels in the codeplug':'Codeplug not loaded yet'}</td></tr>`;return}
+  if(cpZone==null||!cp.zones[cpZone])cpZone=cpCur.zone!=null&&cp.zones[cpCur.zone]?cpCur.zone:0;
+  $('zones').innerHTML=cp.zones.map(z=>`<button class="zb ${z.index===cpZone?'on':''}" onclick="cpZone=${z.index};renderCp()">${esc(z.name)}${z.index===cpCur.zone&&!cpCur.vfo?' ●':''}</button>`).join('');
+  const q=$('cpq').value.trim().toLowerCase();
+  const zs=q?cp.zones:[cp.zones[cpZone]];const rows=[];const seen=new Set();
+  for(const z of zs)for(const c of z.channels){
+    if(q&&!(c.name.toLowerCase().includes(q)||String(c.number)===q||(c.contact&&String(c.contact.id).includes(q))))continue;
+    if(q&&seen.has(c.number))continue;seen.add(c.number);rows.push(chRow(c,z));}
+  $('cplist').innerHTML=rows.join('')||'<tr><td colspan=7 style="color:var(--mute)">No match</td></tr>';
+}
+$('cplist').onclick=async e=>{const tr=e.target.closest('tr[data-z]');if(!tr)return;
+  try{await api('/gateway/api/radio',{zone:+tr.dataset.z,pos:+tr.dataset.p});flash('cpmsg','');setTimeout(loadCp,600)}catch(err){flash('cpmsg',err.message)}};
+$('cpq').oninput=renderCp;
+async function loadCp(reload){
+  try{const r=await fetch('/gateway/api/codeplug'+(reload===true?'?reload=1':''));const j=await r.json();
+    if(j.codeplug)cp=j.codeplug;cpCur=j.current||{};const m=j.meta;
+    $('cpst').textContent=m.state==='loading'?'reading the codeplug from the radio…':m.state==='error'?m.error:
+      m.state==='loaded'?`${cp.zones.length} zones · ${cp.channel_count} channels · read ${new Date(m.loaded_at*1000).toLocaleTimeString()}`:'';
+    renderCp();
+  }catch(e){}
+}
 let after=0;
 async function tncPoll(){
   try{const r=await fetch('/gateway/api/tnc?after='+after);const j=await r.json();const box=$('tlog');const stick=box.scrollTop+box.clientHeight>=box.scrollHeight-8;
@@ -215,5 +259,5 @@ async function tncPoll(){
     while(box.childNodes.length>300)box.removeChild(box.firstChild);if(stick)box.scrollTop=box.scrollHeight;
   }catch(e){}
 }
-poll();radioStatus();tncPoll();dmrPoll();setInterval(poll,1000);setInterval(radioStatus,2000);setInterval(tncPoll,1500);setInterval(dmrPoll,2000);
+poll();radioStatus();tncPoll();dmrPoll();setInterval(poll,1000);setInterval(radioStatus,2000);setInterval(tncPoll,1500);setInterval(dmrPoll,2000);loadCp();setInterval(loadCp,3000);
 </script></body></html>

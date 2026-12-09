@@ -135,7 +135,17 @@ Open `http://<gateway host>:8080/` from any device on the LAN (or over NetBird).
     radio → mesh (for example, to stop bridging without stopping the container).
   - **Radio:** zone, channel, frequency, mode, state and battery, with zone and channel step
     buttons.
-  - **DMR & channel** (over the radio's debug link):
+  - **Channels:** the radio's own zones and channels, read from its codeplug, with frequencies,
+    mode, talkgroup, color code, timeslot, tones and power. Click a channel to switch the radio to
+    it.
+    - It's the radio's own channel selection (as turning the knob, leaving the VFO), so
+      everything comes from the saved channel and stays.
+    - The current channel is highlighted. A search box finds a channel by name, number or
+      talkgroup across all zones.
+    - The gateway reads the codeplug from the radio (`codeplug.bin` by TFTP, a few seconds over
+      USB). It reads it again when the radio reports a codeplug change (a CPS write, a zone edited
+      on the radio), or on **Reload codeplug**.
+  - **DMR & channel** (over the radio's debug link), for settings that aren't in a saved channel:
     - set the mode (FM / DMR), color code (0–15), timeslot (1 / 2) and talk target (a talkgroup,
       or a radio ID as a private call);
     - go back to the channel's own talkgroup, or call back the last caller;
@@ -203,7 +213,9 @@ phone on the server and a phone that reaches only the gateway. They check:
 - the status report;
 - the web controller: login, the proxied panel, the shared front-panel connection (held keys
   released), rig control, zone and channel steps, cross-site refusal, the TNC both ways
-  (including a LAN KISS client), the DMR settings (the exact requests sent to the radio, ranges
+  (including a LAN KISS client), the codeplug's zones and channels (read by TFTP, positions as the
+  radio counts them) and selecting one (over web control, or the debug link when that's taken),
+  the DMR settings (the exact requests sent to the radio, ranges
   checked, refusals explained) and the bridge switches;
 - MMDVM hotspot mode: detected, mesh audio held back, changes refused with the reason, and left on
   request.

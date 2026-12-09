@@ -86,6 +86,7 @@ class Config:
     radio_http_port: int = 80
     radio_rigctl_port: int = 4532
     radio_kiss_port: int = 8001
+    radio_tftp_port: int = 69
     verbose: bool = False
 
     @classmethod
@@ -146,6 +147,7 @@ class Config:
         c.radio_http_port = int(_float("RADIO_HTTP_PORT", c.radio_http_port))
         c.radio_rigctl_port = int(_float("RADIO_RIGCTL_PORT", c.radio_rigctl_port))
         c.radio_kiss_port = int(_float("RADIO_KISS_PORT", c.radio_kiss_port))
+        c.radio_tftp_port = int(_float("RADIO_TFTP_PORT", c.radio_tftp_port))
         c.verbose = _bool("VERBOSE", c.verbose)
         return c
 

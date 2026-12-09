@@ -24,12 +24,13 @@ import os
 import queue
 import secrets
 import socket
+import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import debuglink, ws
+from . import codeplug, debuglink, ws
 
 log = logging.getLogger("gateway.web")
 
@@ -271,6 +272,9 @@ class WebServer:
         self.fail_at: dict = {}
         self._rig_cache = (0.0, {})
         self._radio_cache = (0.0, {})
+        self.cp: dict | None = None          # decoded codeplug
+        self.cp_meta = {"state": "not loaded", "error": "", "loaded_at": 0, "edit": None}
+        self.cp_lock = threading.Lock()
 
     def _password(self) -> str:
         if self.cfg.web_password:
@@ -347,6 +351,75 @@ class WebServer:
                     st = {"ok": False, "error": f"radio debug link: {e}"}
             self._radio_cache = (time.time(), st)
         return st
+
+    # ---------------------------------------------------------------- codeplug
+    def _radio_status(self) -> dict:
+        ip = self.gw.link.radio_ip if self.gw.link.state == "up" else None
+        if not ip:
+            return {}
+        try:
+            c = http.client.HTTPConnection(ip, self.cfg.radio_http_port, timeout=3)
+            c.request("GET", "/status", headers={"Host": ip})
+            r = c.getresponse()
+            data = r.read()
+            c.close()
+            return json.loads(data) if r.status == 200 else {}
+        except (OSError, ValueError):
+            return {}
+
+    def load_codeplug(self):
+        """Reads codeplug.bin from the radio by TFTP and decodes the zones and channels (a few seconds)."""
+        if not self.cp_lock.acquire(blocking=False):
+            return
+        try:
+            ip = self.gw.link.radio_ip if self.gw.link.state == "up" else None
+            if not ip:
+                self.cp_meta.update(state="error", error="radio not connected")
+                return
+            self.cp_meta.update(state="loading", error="")
+            edit = self._radio_status().get("codeplug")
+            t0 = time.time()
+            img = codeplug.tftp_read(ip, "codeplug.bin", self.cfg.radio_tftp_port)
+            cp = codeplug.parse(img)
+            self.cp = cp
+            self.cp_meta.update(state="loaded", loaded_at=time.time(), edit=edit, error="",
+                                bytes=len(img), seconds=round(time.time() - t0, 1))
+            log.info("codeplug read from the radio: %d zones, %d channels (%.1f s)", len(cp["zones"]),
+                     cp["channel_count"], time.time() - t0)
+        except (OSError, ValueError, TimeoutError) as e:
+            self.cp_meta.update(state="error", error=f"reading the codeplug: {e}")
+            log.warning("codeplug: %s", e)
+        finally:
+            self.cp_lock.release()
+
+    def codeplug_view(self, reload: bool = False) -> dict:
+        st0 = self.cp_meta["state"]
+        retry = st0 == "not loaded" or (st0 == "error" and time.time() - self.cp_meta.get("attempt_at", 0) > 60)
+        if reload or (self.cp is None and retry):
+            self.cp_meta["attempt_at"] = time.time()
+            threading.Thread(target=self.load_codeplug, daemon=True).start()
+        elif self.cp is not None and time.time() - self.cp_meta.get("checked", 0) > 15:
+            # the radio counts codeplug edits: read it again when it changed (CPS write, zone edits on the radio)
+            self.cp_meta["checked"] = time.time()
+            edit = self._radio_status().get("codeplug")
+            if edit is not None and self.cp_meta.get("edit") is not None and edit != self.cp_meta["edit"]:
+                threading.Thread(target=self.load_codeplug, daemon=True).start()
+        st = self._radio_status() if self.cp is not None else {}
+        return {"meta": self.cp_meta, "codeplug": self.cp,
+                "current": {"zone": st.get("zone"), "pos": st.get("pos"), "vfo": st.get("vfo")}}
+
+    def select_channel(self, zone: int, pos: int) -> str:
+        """The radio core's own channel selection (leaves the VFO): over the shared web control connection, else
+        the debug link."""
+        if self.hub.command(f"select?zone={zone}&pos={pos}"):
+            return "ok"
+        dl = self.gw.dl if self.gw.link.state == "up" else None
+        if dl is None:
+            raise ConnectionError("radio not connected")
+        dl.radio_raw(debuglink.RADIO_OP_VFO, b"\x00")
+        dl.radio_raw(debuglink.RADIO_OP_ZONE, struct.pack("<H", zone))
+        dl.radio_raw(debuglink.RADIO_OP_ZONE_POS, struct.pack("<H", pos))
+        return "ok (debug link)"
 
     def rig_status(self) -> dict:
         at, st = self._rig_cache
@@ -437,6 +510,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(self._status())
         if path == "/gateway/api/radio":
             return self._json(self.srv.radio_settings())
+        if path == "/gateway/api/codeplug":
+            q = parse_qs(urlsplit(self.path).query)
+            return self._json(self.srv.codeplug_view(reload=bool(q.get("reload"))))
         if path == "/gateway/api/tnc":
             after = int((parse_qs(urlsplit(self.path).query).get("after") or ["0"])[0] or 0)
             return self._json({"packets": self.srv.gw.tnc.since(after)})
@@ -476,12 +552,17 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._json({"result": out, "ok": not bad}, 200 if not bad else 409)
             if path == "/gateway/api/radio":
                 cmd = None
+                if "zone" in req:
+                    z, p = int(req["zone"]), int(req.get("pos", 0))
+                    if z < 0 or p < 0:
+                        return self._json({"error": "zone and pos are 0-based"}, 400)
+                    how = self.srv.select_channel(z, p)
+                    logging.getLogger("gateway").info("channel selected from the web: zone %d, position %d", z, p)
+                    return self._json({"ok": True, "via": how})
                 if "step_channel" in req:
                     cmd = f"step?channel={int(req['step_channel'])}"
                 elif "step_zone" in req:
                     cmd = f"step?zone={int(req['step_zone'])}"
-                elif "zone" in req:
-                    cmd = f"select?zone={int(req['zone'])}" + (f"&pos={int(req['pos'])}" if "pos" in req else "")
                 if cmd is not None:
                     if not self.srv.hub.command(cmd):
                         return self._json({"error": self.srv.hub.error or "radio not connected"}, 503)
@@ -493,7 +574,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if req.get("send"):
                     gw.tnc.send_tnc2(str(req["send"]))
                 return self._json({"ok": True, "enabled": gw.tnc.enabled})
-        except (ValueError, ConnectionError, OSError) as e:
+        except (ValueError, ConnectionError, OSError, debuglink.DebugLinkError) as e:
             return self._json({"error": str(e)}, 409)
         return self._json({"error": "not found"}, 404)
 
