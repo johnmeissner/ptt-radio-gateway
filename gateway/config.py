@@ -38,6 +38,7 @@ def split_list(s: str) -> list:
 
 @dataclass
 class Config:
+    # mesh
     name: str = "Radio Gateway"
     mesh_key: str = ""
     talkgroup_name: str = "Radio"
@@ -51,26 +52,30 @@ class Config:
     relay: bool = True
     allow_private: bool = False
     data_dir: str = "/data"
-    # audio
-    audio_device: str = "auto"
-    audio_backend: str = "alsa"          # alsa (PortAudio) | test
+    # radio link
+    radio_link: str = "usb-network"      # usb-network | ppp | udp
+    radio_ip: str = ""
+    radio_serial_port: str = ""
+    radio_baud: int = 115200
+    radio_switch_to_network: bool = True
+    radio_dhcp: bool = True
+    ppp_unit: int = 7
+    usrp_radio_port: int = 34001
+    usrp_local_port: int = 32001
+    debuglink_port: int = 3334
+    caller_names: bool = True
+    caller_name_format: str = "{gateway}: {caller}"
     # radio -> mesh
-    rx_threshold_db: float = -45.0
-    rx_open_ms: float = 60.0
-    rx_hang_ms: float = 700.0
-    rx_preroll_ms: float = 120.0
+    rx_hang_ms: float = 300.0
     rx_max_s: float = 180.0
     rx_gain_db: float = 0.0
     rx_bitrate: int = 16000
     # mesh -> radio
-    tx_lead_ms: float = 250.0
-    tx_lead_tone_hz: float = 1000.0
-    tx_lead_level: float = 0.08
-    tx_tail_ms: float = 200.0
-    tx_end_tone: bool = False
+    tx_lead_ms: float = 150.0
+    tx_tail_ms: float = 100.0
     tx_gain_db: float = 0.0
-    tx_timeout_s: float = 180.0
-    tx_guard_ms: float = 600.0
+    tx_timeout_s: float = 170.0
+    tx_guard_ms: float = 300.0
     status_port: int = 0
     verbose: bool = False
 
@@ -97,18 +102,27 @@ class Config:
         c.relay = _bool("RELAY", c.relay)
         c.allow_private = _bool("ALLOW_PRIVATE_CALLS", c.allow_private)
         c.data_dir = _env("DATA_DIR", c.data_dir)
-        c.audio_device = _env("AUDIO_DEVICE", c.audio_device)
-        c.audio_backend = _env("AUDIO_BACKEND", c.audio_backend).lower()
-        for attr, key in [("rx_threshold_db", "RX_THRESHOLD_DB"), ("rx_open_ms", "RX_OPEN_MS"),
-                          ("rx_hang_ms", "RX_HANG_MS"), ("rx_preroll_ms", "RX_PREROLL_MS"),
-                          ("rx_max_s", "RX_MAX_S"), ("rx_gain_db", "RX_GAIN_DB"),
-                          ("tx_lead_ms", "TX_LEAD_MS"), ("tx_lead_tone_hz", "TX_LEAD_TONE_HZ"),
-                          ("tx_lead_level", "TX_LEAD_LEVEL"), ("tx_tail_ms", "TX_TAIL_MS"),
-                          ("tx_gain_db", "TX_GAIN_DB"), ("tx_timeout_s", "TX_TIMEOUT_S"),
-                          ("tx_guard_ms", "TX_GUARD_MS")]:
+
+        c.radio_link = _env("RADIO_LINK", c.radio_link).lower()
+        if c.radio_link not in ("usb-network", "ppp", "udp"):
+            raise SystemExit(f"RADIO_LINK: {c.radio_link!r}: use usb-network, ppp or udp")
+        c.radio_ip = _env("RADIO_IP")
+        c.radio_serial_port = _env("RADIO_SERIAL_PORT")
+        c.radio_baud = int(_float("RADIO_BAUD", c.radio_baud))
+        c.radio_switch_to_network = _bool("RADIO_SWITCH_TO_NETWORK", c.radio_switch_to_network)
+        c.radio_dhcp = _bool("RADIO_DHCP", c.radio_dhcp)
+        c.ppp_unit = int(_float("PPP_UNIT", c.ppp_unit))
+        c.usrp_radio_port = int(_float("USRP_RADIO_PORT", c.usrp_radio_port))
+        c.usrp_local_port = int(_float("USRP_LOCAL_PORT", c.usrp_local_port))
+        c.debuglink_port = int(_float("DEBUGLINK_PORT", c.debuglink_port))
+        c.caller_names = _bool("CALLER_NAMES", c.caller_names)
+        c.caller_name_format = _env("CALLER_NAME_FORMAT", c.caller_name_format)
+
+        for attr, key in [("rx_hang_ms", "RX_HANG_MS"), ("rx_max_s", "RX_MAX_S"), ("rx_gain_db", "RX_GAIN_DB"),
+                          ("tx_lead_ms", "TX_LEAD_MS"), ("tx_tail_ms", "TX_TAIL_MS"), ("tx_gain_db", "TX_GAIN_DB"),
+                          ("tx_timeout_s", "TX_TIMEOUT_S"), ("tx_guard_ms", "TX_GUARD_MS")]:
             setattr(c, attr, _float(key, getattr(c, attr)))
         c.rx_bitrate = int(_float("RX_BITRATE", c.rx_bitrate))
-        c.tx_end_tone = _bool("TX_END_TONE", c.tx_end_tone)
         c.status_port = int(_float("STATUS_PORT", c.status_port))
         c.verbose = _bool("VERBOSE", c.verbose)
         return c
@@ -121,4 +135,6 @@ class Config:
             p.append("TALKGROUP_KEY is not set (the key of the talkgroup to bridge)")
         if not self.servers and not self.lan_discovery and not self.static_peers:
             p.append("no SERVERS, STATIC_PEERS or LAN_DISCOVERY: the gateway can't reach anyone")
+        if self.radio_link == "udp" and not self.radio_ip:
+            p.append("RADIO_LINK=udp needs RADIO_IP (the radio's address)")
         return p

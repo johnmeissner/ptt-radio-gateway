@@ -1,0 +1,13 @@
+# udev rules for a radio running RadioFoundry firmware (DM-1701, MD-UV380, MD-380, MD-9600: STM32 radios, USB
+# 1fc9:0094 as a serial port, 1fc9:0096 as a network adapter).
+#   sudo cp host/99-radiofoundry.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+
+# Serial personality: a stable /dev/radiofoundry, and keep ModemManager from probing it with AT commands
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1fc9", ATTRS{idProduct}=="0094", SYMLINK+="radiofoundry", MODE="0660", GROUP="dialout", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1fc9", ATTRS{idProduct}=="0094", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# Network personality: a stable interface name
+SUBSYSTEM=="net", ACTION=="add", ATTRS{idVendor}=="1fc9", ATTRS{idProduct}=="0096", NAME="rfradio0"
+
+# To have the container (RFS_NET_DHCP) configure the adapter instead of NetworkManager, uncomment:
+#SUBSYSTEM=="net", ACTION=="add", ATTRS{idVendor}=="1fc9", ATTRS{idProduct}=="0096", ENV{NM_UNMANAGED}="1"

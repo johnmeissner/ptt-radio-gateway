@@ -1,4 +1,5 @@
-# Mesh PTT radio gateway.
+# Mesh PTT radio gateway for a radio running RadioFoundry, on its USB cable.
+#   sudo cp host/99-radiofoundry.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
 #   cp .env.example .env    # set GATEWAY_NAME, MESH_KEY, TALKGROUP_*, SERVERS
 #   docker compose up -d
 #   docker compose logs -f
@@ -8,16 +9,23 @@ services:
     # Always run the newest release (docker compose up -d fetches it).
     pull_policy: always
     restart: unless-stopped
+    init: true
     env_file: .env
-    # Host networking: phones on the local network find the gateway (LAN discovery) and link to
-    # it on UDP 7480, as they would with another phone. NetBird on the host works the same way.
+    # Host networking: the radio's USB network adapter (or ppp7) is an interface of the host, and phones on
+    # the local network find the gateway (LAN discovery) and link to it on UDP 7480. NetBird on the host works
+    # the same way.
     network_mode: host
-    devices:
-      - /dev/snd:/dev/snd           # the APRS-K1 PRO is a USB sound card
-    group_add:
-      - "${AUDIO_GID:-29}"          # host's audio group (29 on Debian, Ubuntu, Raspberry Pi OS)
+    cap_add:
+      - NET_ADMIN        # bring up the radio's adapter, DHCP it, routes, pppd
     volumes:
-      - gateway-data:/data          # the gateway's identity, so phones keep knowing it
+      - gateway-data:/data   # the gateway's identity, so phones keep knowing it
+      # The whole /dev, so the radio can come and go (it changes from serial port to network adapter when the
+      # gateway switches it, or when it's replugged); the rules below allow only the devices it needs.
+      - /dev:/dev
+    device_cgroup_rules:
+      - "c 166:* rmw"    # /dev/ttyACM* (the radio's USB serial port)
+      - "c 188:* rmw"    # /dev/ttyUSB* (USB-serial cables)
+      - "c 108:0 rmw"    # /dev/ppp (RADIO_LINK=ppp)
 
 volumes:
   gateway-data:

@@ -1,0 +1,33 @@
+#!/bin/sh
+# udhcpc script for a RadioFoundry radio's USB network adapter (cdc_ncm).
+# Applies the address the radio hands out (13.<DMR ID>, or the fixed link's), the radio's routes (DHCP option 121:
+# radios 12/8, their peripherals 13/8, talkgroups 225/8) and the link MTU. Never a default route or DNS: the radio
+# is not a way to the internet.
+
+case "$1" in
+  deconfig)
+    ip -4 addr flush dev "$interface"
+    ip link set dev "$interface" up
+    ;;
+  bound|renew)
+    ip -4 addr flush dev "$interface"
+    ip addr add "$ip/${mask:-32}" dev "$interface"
+    [ -n "$mtu" ] && ip link set dev "$interface" mtu "$mtu"
+    if [ -n "$staticroutes" ]; then
+      set -- $staticroutes
+      while [ $# -ge 2 ]; do
+        if [ "$2" = "0.0.0.0" ]; then
+          ip route replace "$1" dev "$interface"
+        else
+          ip route replace "$1" via "$2" dev "$interface" onlink 2>/dev/null || ip route replace "$1" dev "$interface"
+        fi
+        shift 2
+      done
+    else
+      for n in 12.0.0.0/8 13.0.0.0/8 225.0.0.0/8; do
+        ip route replace "$n" dev "$interface"
+      done
+    fi
+    ;;
+esac
+exit 0

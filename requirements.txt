@@ -1,5 +1,5 @@
-# Runtime (the Docker image takes numpy and cryptography from Debian)
+# Runtime (the Docker image takes numpy, cryptography and pyserial from Debian)
 numpy>=1.26
 cryptography>=42
 opuslib==3.0.1
-sounddevice>=0.5
+pyserial>=3.5

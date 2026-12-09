@@ -1,31 +1,56 @@
 # Mesh PTT radio gateway
 
-Connects a two-way radio to one [Mesh PTT](https://github.com/johnmeissner/ptt-custom) talkgroup,
-both ways, through a **BTECH APRS-K1 PRO** cable (a USB sound card with automatic PTT):
+Connects a radio running [RadioFoundry](https://radiofoundry.org) firmware to one
+[Mesh PTT](https://github.com/johnmeissner/ptt-custom) talkgroup, both ways, over the radio's
+USB cable. The firmware handles the radio side:
 
-- **Mesh → radio:** whoever talks in the talkgroup is transmitted on the radio.
-- **Radio → mesh:** whatever the radio receives is sent to the talkgroup, as a talker named
-  `GATEWAY_NAME`.
-- **Local phones:** the gateway is a full mesh node and relays like the Android app. Phones on
-  its local network find it by themselves; phones that can only reach the gateway still talk to
+- **TX (mesh → radio):** the gateway keys the radio and sends it the audio. The radio transmits
+  with its own vocoder (DMR, as a call to the channel's contact) or its FM path, and applies its own
+  TOT, TX inhibit and busy-channel rules.
+- **RX (radio → mesh):** the radio says when it receives (squelch open, or a DMR call playing) and
+  sends the decoded audio. The gateway sends it to the talkgroup. For DMR calls the talker is named
+  after the caller, e.g. `Crivitz VHF: N0CALL Bob (3106)`.
+- **Local phones:** the gateway is a full mesh node and relays like the Android app. Phones on its
+  local network find it by themselves; phones that can only reach the gateway still talk to
   everyone on the coordination servers, and the other way round.
 
-It runs in Docker on any Linux machine with a USB port (Raspberry Pi included: amd64, arm64 and
-armv7 images). Everything is set in one `.env` file.
+No VOX, no audio levels to tune, no separate audio cable. It runs in Docker on any Linux machine
+with a USB port (Raspberry Pi included: amd64, arm64 and armv7 images), configured by one `.env`
+file.
+
+## How it talks to the radio
+
+Audio and PTT use the USRP voice protocol (the one AllStarLink and DVSwitch use with RadioFoundry):
+8 kHz audio on UDP. Each frame carries a keyup flag. From the gateway, keyup keys the transmitter;
+the radio unkeys itself within 300 ms if the gateway stops. From the radio, keyup means its receiver
+is active. Caller names and status come from the radio's debug link. Both run over an IP link on the
+radio's USB cable:
+
+| `RADIO_LINK` | Link | Radios | Firmware |
+|---|---|---|---|
+| `usb-network` (default) | The radio as a USB network adapter. If it shows up as a serial port, the gateway switches it over the debug link, then gets an address from the radio's DHCP. | USB radios: DM-1701, MD-380, MD-UV380, MD-9600… | Stock RadioFoundry |
+| `ppp` | PPP on the radio's serial port | A USB radio's serial port | Built with `CONFIG_NET_PPP=y` |
+| `udp` | The radio's address is already set up on the host (`RADIO_IP`) | Any | Stock RadioFoundry |
+
+Radios whose only cable is a 115200-baud programming cable (DM-32UV, DM-1801 Pro, DB25-D) can't
+carry voice this way yet: RadioFoundry's PPP link at that speed is too slow for audio, and its
+serial audio transport is designed but not built.
 
 ## Setup
 
-1. **Radio:** plug the cable's K1 plug into the radio and the USB-C end into the computer.
-   - Turn the radio's **squelch on** (so it's silent between calls) and its **VOX off** (the
-     cable keys the radio itself).
-   - Set the radio volume to about half, then fine-tune with `--levels` (below).
-   - Pick the channel to bridge.
-2. **Config:**
+1. **Radio:**
+   - Put RadioFoundry on it and pick the channel to bridge. For DMR, set the channel's contact to
+     the talkgroup you want to transmit to.
+   - Optionally turn on **Settings > Connections > USB network at start**. Otherwise the gateway
+     switches the radio itself.
+   - Plug it into the computer by USB.
+2. **Host (once):** install the udev rule. It gives the radio stable names and keeps ModemManager
+   off its serial port:
    ```
    git clone https://github.com/johnmeissner/ptt-radio-gateway && cd ptt-radio-gateway
-   cp .env.example .env
+   sudo cp host/99-radiofoundry.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
    ```
-   Set at least:
+3. **Config:** `cp .env.example .env`, then set at least:
 
    | Variable | Value |
    |---|---|
@@ -33,62 +58,69 @@ armv7 images). Everything is set in one `.env` file.
    | `MESH_KEY` | The apps' mesh key (Settings → Mesh key) |
    | `TALKGROUP_NAME`, `TALKGROUP_KEY` | The talkgroup to bridge, as configured in the apps |
    | `SERVERS` | Coordination servers, comma separated, e.g. `https://ptt1.radiomesh.me:8443,https://ptt2.radiomesh.me:8443` |
-3. **Check the sound card and levels:**
-   ```
-   docker compose run --rm gateway --list-devices   # the cable shows up as a USB audio device
-   docker compose run --rm gateway --levels         # live audio level from the radio
-   ```
-   Note the level with the squelch closed and while someone talks on the channel, and set
-   `RX_THRESHOLD_DB` between the two (default −45 dBFS).
-4. **Start:**
+4. **Check the radio:** `docker compose run --rm gateway --find-radio` lists the radio's serial port
+   or network adapter, its address, its firmware and whether it has USRP audio.
+5. **Start:**
    ```
    docker compose up -d
    docker compose logs -f
    ```
-   The phones now list the gateway in the talkgroup.
+   The log shows the radio link coming up (`radio link up: radio at 12.x.y.z`), then every
+   transmission (`radio TX: <mesh talker>`, `radio RX -> <talkgroup>: <caller>`). The phones list
+   the gateway in the talkgroup.
 
-`docker compose up -d` always fetches the newest image (`pull_policy: always`).
+`docker compose up -d` always fetches the newest image (`pull_policy: always`). The container uses
+host networking with `NET_ADMIN` (to bring up the radio's adapter, or run pppd) and sees `/dev`, so
+the radio can change from serial port to network adapter and back. The device rules in the compose
+file limit it to the radio's serial ports and `/dev/ppp`.
 
-## How it decides when to transmit
+## Behavior
 
-| Direction | Trigger | Details |
-|---|---|---|
-| Radio → mesh | Radio audio above `RX_THRESHOLD_DB` for `RX_OPEN_MS` | `RX_PREROLL_MS` of audio from just before is included, so the first word is whole. Ends after `RX_HANG_MS` of quiet, or at `RX_MAX_S`. |
-| Mesh → radio | Voice in the talkgroup | The cable keys the radio when audio starts. A short, quiet lead-in tone (`TX_LEAD_MS`, `TX_LEAD_TONE_HZ`, `TX_LEAD_LEVEL`) plays while the radio keys up, then the voice, then `TX_TAIL_MS` of silence. Several talkers are mixed. `TX_TIMEOUT_S` is a time-out timer. |
-
-The gateway is half duplex. While it transmits on the radio, and for `TX_GUARD_MS` after, it
-ignores the radio's audio, so it never re-sends itself. If the radio is receiving when someone
-talks in the mesh, the radio isn't keyed over it (the log says so).
-
-Private calls to the gateway go on the radio only with `ALLOW_PRIVATE_CALLS=true`. Text messages
-to the gateway are logged.
+- **Mesh → radio:**
+  - Voice in the talkgroup is mixed and resampled to 8 kHz, then sent with keyup.
+  - Before the first word, `TX_LEAD_MS` of keyed silence gives the DMR call time to set up;
+    `TX_TAIL_MS` of keyed silence follows the last word.
+  - `TX_TIMEOUT_S` (170 s) is the gateway's own time-out, under the radio's 180 s limit for host
+    transmissions.
+- **Radio → mesh:**
+  - The transmission into the talkgroup starts with the radio's receive and ends `RX_HANG_MS`
+    after it.
+  - DMR callers are named from the radio's talker alias, contact name or ID (`CALLER_NAMES`,
+    `CALLER_NAME_FORMAT`).
+- **Half duplex:**
+  - While the radio receives, mesh talkers aren't put on the air over the call (the log says so).
+  - While the gateway transmits, and for `TX_GUARD_MS` after, the radio's receive is ignored.
+- **Recovery:** if the radio is unplugged or restarts, the gateway drops any call in progress and
+  reconnects (switching and DHCPing again as needed). The mesh side keeps running meanwhile.
+- **Private calls and messages:** private calls to the gateway go on the radio only with
+  `ALLOW_PRIVATE_CALLS=true`. Text messages to the gateway are logged.
 
 ## Local phones and NetBird
 
-The container uses host networking, so:
+With host networking:
+- Phones on the same network discover the gateway and link to it on UDP 7480.
+- Phones or sites over NetBird (NetBird on the host) can be listed as `STATIC_PEERS`
+  (`100.x.y.z:7480`), or phones can add the gateway as a fixed peer.
 
-- **Phones on the same network** discover the gateway by LAN discovery and link to it on UDP 7480.
-- **Phones or sites over NetBird** (NetBird on the host) can be listed as `STATIC_PEERS`
-  (`100.x.y.z:7480`, commas); phones can also add the gateway as a fixed peer.
-
-With `RELAY=true` (default) the gateway passes traffic between those phones and the servers, like
-the Android app's relay setting. In the apps' peer list the gateway appears with its route, e.g.
-"Local network (direct)" or "Through server PTT 1 → ptt2".
+With `RELAY=true` (default) the gateway passes traffic between those phones and the servers. The
+apps' peer list shows the gateway's route, e.g. "Local network (direct)" or "Through server PTT 1 →
+ptt2".
 
 ## Monitoring
 
-- **Logs:** every radio transmission (`radio TX: <talker>`, `radio RX -> <talkgroup>`), the
-  server connection, and a status line every 10 minutes.
-- **Status page:** with `STATUS_PORT=8090`, `http://<host>:8090/status` returns JSON with the
-  server, the peers and how each is reached, whether the radio is transmitting or receiving, and
-  the live audio level. `/healthz` returns `ok`.
-- **Audio recovery:** if the sound card stops delivering audio (cable unplugged), the gateway
-  reopens it every few seconds, and the mesh side keeps running meanwhile.
+- **Logs:** the radio link, the server connection, every transmission both ways, and a status line
+  every 10 minutes.
+- **Status page:** with `STATUS_PORT=8090`, `http://<host>:8090/status` returns JSON with:
+  - the radio link and its address, and who is talking now;
+  - frame counters and the radio's own USRP counters;
+  - the server, and the peers with how each is reached.
+
+  `/healthz` returns `ok`.
 
 ## Several gateways on one machine
 
-Give each its own directory (and so its own `.env` and data volume), its own `UDP_PORT`, and its
-own `AUDIO_DEVICE` (part of the device name or its number from `--list-devices`).
+Each needs its own radio, directory (`.env`, data volume) and `UDP_PORT`. Set `RADIO_IP` or
+`RADIO_SERIAL_PORT` to tell the radios apart, and give each its own `USRP_LOCAL_PORT`.
 
 ## All settings
 
@@ -101,15 +133,17 @@ The protocol core is the same code as the Windows app, taken from
 
 ```
 scripts/fetch-mesh-core.sh                 # copies it to ./mesh
-pip install -r requirements.txt            # plus libopus (and PortAudio for real audio)
+pip install -r requirements.txt            # plus libopus
 PTT_COORD_SERVER=/path/to/ptt-coord-server python3 tests/test_gateway.py
 ```
 
-The tests need no radio. They run a real coordination server, the gateway on a simulated sound
-card, a phone on the server and a phone that reaches only the gateway, and check:
-- mesh → radio, with the lead-in tone;
-- radio → mesh, including the pre-roll;
+The tests need no radio. They run a simulated RadioFoundry radio (USRP with the firmware's keyup
+rules, plus the debug link's caller and USRP views), a real coordination server, the gateway, a
+phone on the server and a phone that reaches only the gateway. They check:
+- mesh → radio: one keyed transmission with lead-in, the right audio, and unkey;
+- radio → mesh: DMR with the caller's name, and FM in mu-law;
 - relaying between local and remote phones;
+- busy-channel lockout;
 - half duplex;
 - the status report.
 
@@ -119,4 +153,5 @@ workflow by hand rebuilds it with the newest mesh core.
 
 ## License
 
-GPL-3.0-or-later, like Mesh PTT.
+GPL-3.0-or-later, like Mesh PTT. The udev rule and DHCP script come from
+[radioscanner-docker](https://github.com/johnmeissner/radioscanner-docker).

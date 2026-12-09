@@ -1,19 +1,19 @@
-"""Radio gateway: one Mesh PTT talkgroup <-> one two-way radio.
+"""Radio gateway: one Mesh PTT talkgroup <-> one radio running RadioFoundry, over its USB / serial cable.
 
-Mesh -> radio: voice in the talkgroup is decoded, mixed and played into the radio cable. The
-APRS-K1 PRO keys the radio by itself when audio arrives (auto PTT), so a short lead-in tone is
-played first to give the radio time to key up before the first word.
+The radio's firmware does the radio side: it transmits while the gateway keys it (USRP keyup), with its own
+vocoder (DMR, as a call to the channel's contact) or FM path, its TOT and its refusals (TX inhibit, busy
+channel); and it tells the gateway when it receives (USRP keyup from the radio = its squelch is open or a DMR
+call is playing), with the decoded audio. No VOX and no audio level guessing.
 
-Radio -> mesh: the radio's speaker audio comes back through the cable. When its level stays above
-RX_THRESHOLD_DB the gateway starts a transmission into the talkgroup (including a short pre-roll,
-so the first syllable isn't lost) and ends it after RX_HANG_MS of quiet. Use the radio's squelch
-so that it's silent between calls.
+Mesh -> radio: voice in the talkgroup is decoded, mixed, converted to 8 kHz and sent to the radio with keyup,
+after TX_LEAD_MS of keyed silence (call set-up) and followed by TX_TAIL_MS.
+Radio -> mesh: while the radio reports a signal, its audio goes to the talkgroup. For DMR calls the talker is
+named after the caller (from the radio's debug link), e.g. "Crivitz VHF: Bob (3106)".
 
-Half duplex: while the gateway is transmitting on the radio (and for TX_GUARD_MS after), the
-radio's audio is ignored, so the gateway never hears itself.
+Half duplex: while the gateway keys the radio (and TX_GUARD_MS after), the radio's audio is ignored; while the
+radio receives, mesh talkers aren't put on the air over it.
 
-The gateway is also a full mesh node: it relays for phones on the local network, as the Android
-app does, so phones that can only reach the gateway still talk to everyone else.
+The gateway is a full mesh node too: it relays for phones on the local network like the Android app.
 """
 from __future__ import annotations
 
@@ -21,8 +21,8 @@ import collections
 import json
 import logging
 import os
-import queue
 import signal
+import socket
 import struct
 import sys
 import threading
@@ -31,9 +31,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
 
-from . import __version__
-from .audio import FRAME, RATE, SoundDeviceBackend, TestBackend, frames_of, gain, level_db, tone
+from . import __version__, debuglink, usrp
 from .config import Config
+from .dsp import MESH_FRAME, MESH_RATE, Down, Up, gain, level_db
+from .radiolink import RadioLink
 
 from mesh import Identity, Listener, MeshConfig, MeshKeys, MeshNode, ServerConfig, Talkgroup, Target  # noqa: E402
 
@@ -46,6 +47,7 @@ except Exception as e:  # libopus missing
 log = logging.getLogger("gateway")
 
 FRAMES_PER_PACKET = 2  # 40 ms per voice packet, as the apps send
+TICK = 0.02
 
 
 def pack(frames: list) -> bytes:
@@ -68,27 +70,22 @@ def unpack(payload: bytes) -> list:
 
 
 class TxPlayer:
-    """Mixes mesh voice streams into 20 ms frames for the radio, with lead-in, tail, optional
-    end tone and a time-out timer. pull() is called by the audio thread."""
+    """Mixes mesh voice streams into 48 kHz 20 ms frames for the radio. pull() returns a frame while the radio
+    should be keyed (keyed silence during the lead-in, gaps and the tail) and None while it should be unkeyed."""
 
     IDLE, LEAD, VOICE, TAIL = "idle", "lead", "voice", "tail"
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.lock = threading.Lock()
-        self.streams: dict = {}         # id -> {"q": deque, "ended": bool, "started": bool, "name": str}
+        self.streams: dict = {}
         self.state = self.IDLE
-        self.pending = collections.deque()   # frames of lead-in / end tone to play
-        self.tail_left = 0
+        self.left = 0
         self.keyed_at = 0.0
-        self.last_out = 0.0              # when audio last went to the radio
+        self.last_out = 0.0
         self.timed_out = False
         self.talker = ""
-        lead = tone(cfg.tx_lead_tone_hz, cfg.tx_lead_ms, cfg.tx_lead_level) if cfg.tx_lead_ms > 0 \
-            else np.zeros(0, dtype=np.int16)
-        self.lead_frames = frames_of(lead) if len(lead) else []
-        self.end_frames = frames_of(tone(880, 120, 0.15)) if cfg.tx_end_tone else []
-        self.tail_frames = max(0, int(cfg.tx_tail_ms / 20))
+        self.silence = np.zeros(MESH_FRAME, dtype=np.int16)
 
     def add_stream(self, sid: str, name: str):
         with self.lock:
@@ -97,7 +94,7 @@ class TxPlayer:
     def add(self, sid: str, pcm: np.ndarray):
         with self.lock:
             s = self.streams.get(sid)
-            if s is not None and len(s["q"]) < 500:   # 10 s cap
+            if s is not None and len(s["q"]) < 500:
                 s["q"].append(pcm)
 
     def end_stream(self, sid: str):
@@ -109,22 +106,29 @@ class TxPlayer:
     def drop_all(self):
         with self.lock:
             self.streams.clear()
+            self.state = self.IDLE
 
     @property
     def active(self) -> bool:
-        """The radio is (or is about to be) transmitting."""
         return self.state != self.IDLE
 
+    def recently_active(self, guard_s: float) -> bool:
+        return self.active or time.monotonic() - self.last_out < guard_s
+
     def _ready(self, s) -> bool:
-        # small jitter buffer: start a stream once it has 60 ms queued (or has ended)
         if not s["started"] and (len(s["q"]) >= 3 or (s["ended"] and s["q"])):
             s["started"] = True
         return s["started"] and bool(s["q"])
 
+    def _mix(self, ready) -> np.ndarray:
+        mix = np.zeros(MESH_FRAME, dtype=np.float32)
+        for s in ready:
+            mix += s["q"].popleft().astype(np.float32)
+        return gain(np.clip(mix, -32768, 32767).astype(np.int16), self.cfg.tx_gain_db)
+
     def pull(self):
         with self.lock:
             now = time.monotonic()
-            # finished streams
             for k in [k for k, s in self.streams.items() if s["ended"] and not s["q"]]:
                 del self.streams[k]
             ready = [s for s in self.streams.values() if self._ready(s)]
@@ -132,182 +136,230 @@ class TxPlayer:
                 if not ready:
                     return None
                 self.state = self.LEAD
+                self.left = max(0, int(self.cfg.tx_lead_ms / 20))
                 self.keyed_at = now
                 self.timed_out = False
                 self.talker = ready[0]["name"]
-                self.pending = collections.deque(self.lead_frames)
                 log.info("radio TX: %s", self.talker)
             if self.cfg.tx_timeout_s > 0 and now - self.keyed_at > self.cfg.tx_timeout_s and not self.timed_out:
-                log.warning("radio TX time-out after %.0f s: dropping audio until the talker stops",
-                            self.cfg.tx_timeout_s)
+                log.warning("radio TX time-out after %.0f s: unkeying until the talker stops", self.cfg.tx_timeout_s)
                 self.timed_out = True
             if self.timed_out:
                 for s in self.streams.values():
                     s["q"].clear()
                 if not self.streams:
-                    self.state, self.pending = self.IDLE, collections.deque()
-                    self.last_out = now
+                    self.state = self.IDLE
                 return None
+            self.last_out = now
             if self.state == self.LEAD:
-                if self.pending:
-                    self.last_out = now
-                    return self.pending.popleft()
+                if self.left > 0:
+                    self.left -= 1
+                    return self.silence
                 self.state = self.VOICE
             if self.state == self.VOICE:
                 if ready:
-                    mix = np.zeros(FRAME, dtype=np.float32)
-                    for s in ready:
-                        mix += s["q"].popleft().astype(np.float32)
-                    self.last_out = now
-                    return gain(np.clip(mix, -32768, 32767).astype(np.int16), self.cfg.tx_gain_db)
+                    return self._mix(ready)
                 if self.streams:
-                    # a stream is still running but its audio is late: keep the radio keyed
-                    self.last_out = now
-                    return np.zeros(FRAME, dtype=np.int16)
+                    return self.silence      # a talker's audio is late: stay keyed
                 self.state = self.TAIL
-                self.tail_left = self.tail_frames
-                self.pending = collections.deque(self.end_frames)
+                self.left = max(0, int(self.cfg.tx_tail_ms / 20))
             if self.state == self.TAIL:
-                if ready:  # someone else started talking: carry on without re-keying
+                if ready:
                     self.state = self.VOICE
-                    return self.pull_locked_voice(ready, now)
-                if self.pending:
-                    self.last_out = now
-                    return self.pending.popleft()
-                if self.tail_left > 0:
-                    self.tail_left -= 1
-                    self.last_out = now
-                    return np.zeros(FRAME, dtype=np.int16)
+                    return self._mix(ready)
+                if self.left > 0:
+                    self.left -= 1
+                    return self.silence
                 self.state = self.IDLE
-                log.info("radio TX end")
+                log.info("radio TX end (%.1f s)", now - self.keyed_at)
                 return None
             return None
 
-    def pull_locked_voice(self, ready, now):
-        mix = np.zeros(FRAME, dtype=np.float32)
-        for s in ready:
-            mix += s["q"].popleft().astype(np.float32)
-        self.last_out = now
-        return gain(np.clip(mix, -32768, 32767).astype(np.int16), self.cfg.tx_gain_db)
 
-    def recently_active(self, guard_s: float) -> bool:
-        return self.active or time.monotonic() - self.last_out < guard_s
-
-
-class RxKeyer:
-    """Turns the radio's audio into mesh transmissions (software squelch / VOX)."""
+class RadioRx:
+    """Radio -> mesh: follows the radio's receive state (USRP keyup from the radio)."""
 
     def __init__(self, gw: "Gateway"):
         self.gw = gw
-        cfg = gw.cfg
-        self.cfg = cfg
-        self.q: queue.Queue = queue.Queue(maxsize=500)
-        self.pre = collections.deque(maxlen=max(1, int(cfg.rx_preroll_ms / 20)))
-        self.open_need = max(1, int(cfg.rx_open_ms / 20))
-        self.hang = max(1, int(cfg.rx_hang_ms / 20))
-        self.loud = 0
-        self.quiet = 0
+        self.cfg = gw.cfg
+        self.up = Up()
+        self.open = False
         self.tx = None
         self.enc = None
         self.buf = []
         self.started = 0.0
+        self.last_cos = 0.0
         self.level = -120.0
-        self.active = False
-        self.last_frame = time.monotonic()
+        self.talker = ""
+        self.calls = 0
 
-    def feed(self, f: np.ndarray):
-        self.last_frame = time.monotonic()
-        try:
-            self.q.put_nowait(f)
-        except queue.Full:
-            pass
-
-    def run(self):
-        while True:
-            f = self.q.get()
-            try:
-                self._frame(f)
-            except Exception as e:
-                log.error("radio RX: %r", e)
-
-    def _frame(self, f: np.ndarray):
-        f = gain(f, self.cfg.rx_gain_db)
-        db = level_db(f)
-        self.level = db
+    def frame(self, f: usrp.Frame):
+        """A voice frame from the radio (receiver thread)."""
         if self.gw.player.recently_active(self.cfg.tx_guard_ms / 1000):
-            # we're transmitting on the radio: what comes back is ourselves (or nothing)
-            if self.active:
-                self._close("radio keyed by the mesh")
-            self.loud = 0
-            self.pre.clear()
+            if self.open:
+                self.close("radio keyed by the mesh")
             return
-        loud = db >= self.cfg.rx_threshold_db
-        if not self.active:
-            self.pre.append(f)
-            self.loud = self.loud + 1 if loud else 0
-            if self.loud >= self.open_need:
-                self._open()
+        if not f.keyup or f.pcm is None:
             return
-        self._send(f)
-        self.quiet = 0 if loud else self.quiet + 1
-        if self.quiet >= self.hang:
-            self._close("quiet")
-        elif self.cfg.rx_max_s > 0 and time.monotonic() - self.started > self.cfg.rx_max_s:
-            self._close(f"longer than RX_MAX_S ({self.cfg.rx_max_s:.0f} s)")
+        now = time.monotonic()
+        self.last_cos = now
+        pcm = gain(f.pcm, self.cfg.rx_gain_db)
+        self.level = level_db(pcm)
+        if not self.open:
+            self._open()
+        if self.open:
+            self._send(self.up(pcm))
+            if self.cfg.rx_max_s > 0 and now - self.started > self.cfg.rx_max_s:
+                self.close(f"longer than RX_MAX_S ({self.cfg.rx_max_s:.0f} s)")
+
+    def tick(self, now: float):
+        if self.open and now - self.last_cos > self.cfg.rx_hang_ms / 1000:
+            self.close("radio receive ended")
 
     def _open(self):
         node = self.gw.node
         if node is None or opuslib is None:
             return
-        self.enc = opuslib.Encoder(RATE, 1, "voip")
+        caller = self.gw.caller() if self.cfg.caller_names else None
+        name = self.cfg.caller_name_format.format(gateway=self.cfg.name, caller=caller) if caller else None
+        self.talker = name or self.cfg.name
+        self.enc = opuslib.Encoder(MESH_RATE, 1, "voip")
         try:
             self.enc.bitrate = self.cfg.rx_bitrate
         except Exception:
             pass
-        self.tx = node.start_talk(Target(talkgroup=self.gw.tg), 1, RATE, 20)
-        self.active = True
+        self.up.reset()
+        self.tx = node.start_talk(Target(talkgroup=self.gw.tg), 1, MESH_RATE, 20, name=name)
+        self.open = True
         self.started = time.monotonic()
-        self.quiet = 0
         self.buf = []
-        log.info("radio RX -> %s (%.0f dBFS)", self.gw.tg.name, self.level)
-        pre = list(self.pre)
-        self.pre.clear()
-        for f in pre:
-            self._send(f)
+        self.calls += 1
+        log.info("radio RX -> %s: %s", self.gw.tg.name, self.talker)
 
-    def _send(self, f: np.ndarray):
+    def _send(self, pcm48: np.ndarray):
         if self.tx is None:
             return
-        self.buf.append(self.enc.encode(f.tobytes(), FRAME))
+        self.buf.append(self.enc.encode(pcm48.tobytes(), MESH_FRAME))
         if len(self.buf) >= FRAMES_PER_PACKET:
             self.tx.send(pack(self.buf))
             self.buf = []
 
-    def _close(self, why: str):
+    def close(self, why: str):
         if self.tx is not None:
             if self.buf:
                 self.tx.send(pack(self.buf))
             self.tx.end()
             log.info("radio RX end (%s, %.1f s)", why, time.monotonic() - self.started)
-        self.tx, self.buf, self.active = None, [], False
-        self.loud = self.quiet = 0
+        self.tx, self.buf, self.open = None, [], False
+
+
+class RadioPort:
+    """The USRP endpoint towards the radio."""
+
+    def __init__(self, gw: "Gateway"):
+        self.gw = gw
+        self.cfg = gw.cfg
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("0.0.0.0", self.cfg.usrp_local_port))
+        self.radio: tuple | None = None
+        self.seq = 0
+        self.down = Down()
+        self.keyed = False
+        self.unkey_frames = 0
+        self.rx_frames = self.tx_frames = 0
+        self.last_rx = 0.0
+
+    def set_radio(self, ip: str | None):
+        self.radio = (ip, self.cfg.usrp_radio_port) if ip else None
+        if self.radio:
+            self._send(usrp.pack(self._seq(), False, usrp.TYPE_PING))
+
+    def _seq(self) -> int:
+        self.seq = (self.seq + 1) & 0xFFFFFFFF
+        return self.seq
+
+    def _send(self, b: bytes):
+        r = self.radio
+        if r is None:
+            return
+        try:
+            self.sock.sendto(b, r)
+        except OSError as e:
+            log.debug("usrp send: %s", e)
+
+    def receive_loop(self):
+        while True:
+            try:
+                b, src = self.sock.recvfrom(2048)
+            except OSError:
+                time.sleep(0.1)
+                continue
+            r = self.radio
+            if r is None or src[0] != r[0]:
+                continue
+            f = usrp.parse(b)
+            if f is None or f.type not in (usrp.TYPE_VOICE, usrp.TYPE_ULAW):
+                continue
+            self.rx_frames += 1
+            self.last_rx = time.monotonic()
+            try:
+                self.gw.rx.frame(f)
+            except Exception as e:
+                log.error("radio RX: %r", e)
+
+    def tx_loop(self):
+        """Every 20 ms: the next frame to the radio while keyed; a few keyup-0 frames to unkey; pings when idle."""
+        nxt = time.monotonic()
+        last_ping = 0.0
+        while True:
+            now = time.monotonic()
+            try:
+                frame = self.gw.player.pull()
+                if frame is not None and self.gw.rx.open:
+                    # the radio is receiving: don't transmit over the call
+                    self.gw.player.drop_all()
+                    log.info("radio busy receiving: mesh audio not transmitted")
+                elif frame is not None and self.radio is not None:
+                    self._send(usrp.pack(self._seq(), True, usrp.TYPE_VOICE, self.down(frame)))
+                    self.tx_frames += 1
+                    self.keyed = True
+                    self.unkey_frames = 3
+                elif self.unkey_frames > 0:
+                    self._send(usrp.pack(self._seq(), False, usrp.TYPE_VOICE))
+                    self.unkey_frames -= 1
+                    if self.unkey_frames == 0:
+                        self.keyed = False
+                        self.down.reset()
+                elif now - last_ping > 5:
+                    self._send(usrp.pack(self._seq(), False, usrp.TYPE_PING))   # keeps us the radio's peer
+                    last_ping = now
+                self.gw.rx.tick(now)
+            except Exception as e:
+                log.error("radio TX: %r", e)
+            nxt += TICK
+            delay = nxt - time.monotonic()
+            if delay < -0.2:
+                nxt = time.monotonic()
+            else:
+                time.sleep(max(0.0, delay))
 
 
 class Gateway(Listener):
-    def __init__(self, cfg: Config, backend: str | None = None):
+    def __init__(self, cfg: Config):
         self.cfg = cfg
         self.mesh_keys = MeshKeys.from_text(cfg.mesh_key)
         self.tg = Talkgroup.from_text(cfg.talkgroup_name, cfg.talkgroup_key)
         self.player = TxPlayer(cfg)
-        self.keyer = RxKeyer(self)
+        self.rx = RadioRx(self)
+        self.port: RadioPort | None = None
+        self.link = RadioLink(cfg)
+        self.dl: debuglink.Client | None = None
+        self.radio_info: dict = {}
         self.decoders: dict = {}
         self.node: MeshNode | None = None
-        self.last_rx = None      # (name, time) of the last mesh talker played on the radio
-        kind = backend or cfg.audio_backend
-        if kind == "test":
-            self.audio = TestBackend(self.keyer.feed, self.player.pull)
-        else:
-            self.audio = SoundDeviceBackend(self.keyer.feed, self.player.pull, cfg.audio_device)
+        self.last_mesh_talker = None
+        self.stop_ev = threading.Event()
 
     # ------------------------------------------------------------------ setup
     def identity(self) -> Identity:
@@ -327,8 +379,8 @@ class Gateway(Listener):
                 f.write(ident.serialize())
             os.replace(tmp, path)
         except OSError as e:
-            log.warning("can't save the identity in %s (%s): it changes on every restart; mount a volume "
-                        "at DATA_DIR", self.cfg.data_dir, e)
+            log.warning("can't save the identity in %s (%s): it changes on every restart; mount a volume at "
+                        "DATA_DIR", self.cfg.data_dir, e)
         return ident
 
     def mesh_config(self) -> MeshConfig:
@@ -343,65 +395,96 @@ class Gateway(Listener):
         ident = self.identity()
         log.info("Mesh PTT radio gateway %s: %r, node %s, network %s, talkgroup %r", __version__, self.cfg.name,
                  ident.node_id[:4].hex(), self.mesh_keys.network_id.hex(), self.tg.name)
-        log.info("servers: %s; LAN discovery %s; relay for local phones %s; UDP port %d",
+        log.info("servers: %s; LAN discovery %s; relay for local phones %s; UDP port %d; radio link %s",
                  ", ".join(self.cfg.servers) or "none", "on" if self.cfg.lan_discovery else "off",
-                 "on" if self.cfg.relay else "off", self.cfg.udp_port)
+                 "on" if self.cfg.relay else "off", self.cfg.udp_port, self.cfg.radio_link)
+        self.port = RadioPort(self)
         self.node = MeshNode(ident, self.mesh_config(), self)
         self.node.start()
         self.node.set_listening([self.tg])
-        threading.Thread(target=self.keyer.run, name="radio-rx", daemon=True).start()
-        self.start_audio()
-        threading.Thread(target=self._audio_watchdog, name="audio-watchdog", daemon=True).start()
-
-    def start_audio(self) -> bool:
-        try:
-            self.audio.start()
-            self.keyer.last_frame = time.monotonic()
-            self.audio_ok = True
-            return True
-        except SystemExit:
-            raise
-        except Exception as e:
-            self.audio_ok = False
-            log.error("sound card: %s. Is the APRS-K1 PRO plugged in, and /dev/snd passed to the container "
-                      "(devices: /dev/snd, group_add: audio)? Retrying every 10 s; the mesh side keeps running.", e)
-            return False
-
-    def _audio_watchdog(self):
-        """Reopens the sound card if it stops delivering audio (cable unplugged, USB reset)."""
-        while True:
-            time.sleep(5)
-            if getattr(self, "audio_ok", False) and time.monotonic() - self.keyer.last_frame < 5:
-                continue
-            if getattr(self, "audio_ok", False):
-                log.warning("no audio from the sound card for 5 s: reopening it")
-            try:
-                self.audio.stop()
-            except Exception:
-                pass
-            if not self.start_audio():
-                time.sleep(5)
+        threading.Thread(target=self.port.receive_loop, name="usrp-rx", daemon=True).start()
+        threading.Thread(target=self.port.tx_loop, name="usrp-tx", daemon=True).start()
+        threading.Thread(target=self._supervise, name="radio-link", daemon=True).start()
 
     def stop(self):
+        self.stop_ev.set()
         try:
-            self.keyer._close("stopping")
+            self.rx.close("stopping")
         except Exception:
             pass
-        self.audio.stop()
+        self.player.drop_all()
+        time.sleep(0.1)
+        self.link.close()
         if self.node:
             self.node.stop()
+
+    # ------------------------------------------------------------------ the radio link
+    def _supervise(self):
+        while not self.stop_ev.is_set():
+            ip = self.link.connect(self.stop_ev)
+            if not ip:
+                return
+            self.dl = debuglink.udp_client(ip, self.cfg.debuglink_port, timeout=0.5)
+            self.port.set_radio(ip)
+            self._check_radio(first=True)
+            fails = 0
+            last_check = time.monotonic()
+            while not self.stop_ev.wait(2):
+                if not self.link.alive():
+                    log.warning("radio link lost (radio unplugged or restarted?): reconnecting")
+                    break
+                if time.monotonic() - last_check > 30:
+                    last_check = time.monotonic()
+                    fails = 0 if self._check_radio() else fails + 1
+                    if fails == 3:
+                        log.warning("the radio doesn't answer on its debug link at %s", ip)
+            self.port.set_radio(None)
+            self.rx.close("radio link lost")
+            self.player.drop_all()
+            self.link.close()
+            self.link.state = "reconnecting"
+
+    def _check_radio(self, first: bool = False) -> bool:
+        try:
+            kv = self.dl.view(debuglink.VIEW_USRP)
+        except Exception as e:
+            if first:
+                log.warning("radio debug link at %s: %s (USRP audio may still work)", self.link.radio_ip, e)
+            return False
+        self.radio_info = kv
+        if first:
+            if kv.get("usrp.built") == "0":
+                log.error("this radio's firmware has no USRP audio (CONFIG_NET_USRP): the gateway can't carry "
+                          "voice through it")
+            else:
+                log.info("radio audio link ready (USRP): radio's peer %s, receive audio %s", kv.get("usrp.peer"),
+                         "on" if kv.get("usrp.rx_on") == "1" else "off")
+        return True
+
+    def caller(self) -> str | None:
+        """Who the radio is receiving (DMR caller), or None (FM, or not known)."""
+        dl = self.dl
+        if dl is None:
+            return None
+        try:
+            return debuglink.caller_from_view(dl.view(debuglink.VIEW_DMR_CALL, timeout=0.3))
+        except Exception:
+            return None
 
     # ------------------------------------------------------------------ mesh events
     def on_rx_start(self, s):
         ours = s.talkgroup is not None and s.talkgroup.tag == self.tg.tag
         if not ours and not (s.private and self.cfg.allow_private):
             return
-        if self.keyer.active:
+        if self.rx.open:
             log.info("%s talks while the radio is receiving: not keying the radio", s.sender_name)
             return
-        self.decoders[s.id] = opuslib.Decoder(RATE, 1)
+        if self.port is None or self.port.radio is None:
+            log.info("%s talks, but the radio isn't connected", s.sender_name)
+            return
+        self.decoders[s.id] = opuslib.Decoder(MESH_RATE, 1)
         self.player.add_stream(s.id, s.sender_name + (" (private)" if s.private else ""))
-        self.last_rx = (s.sender_name, time.time())
+        self.last_mesh_talker = s.sender_name
 
     def on_rx_audio(self, s, seq, payload):
         dec = self.decoders.get(s.id)
@@ -409,12 +492,12 @@ class Gateway(Listener):
             return
         for f in unpack(payload):
             try:
-                pcm = np.frombuffer(dec.decode(f, FRAME * 3), dtype=np.int16)
+                pcm = np.frombuffer(dec.decode(f, MESH_FRAME * 3), dtype=np.int16)
             except Exception:
                 continue
-            for i in range(0, len(pcm), FRAME):
-                chunk = pcm[i:i + FRAME]
-                if len(chunk) == FRAME:
+            for i in range(0, len(pcm), MESH_FRAME):
+                chunk = pcm[i:i + MESH_FRAME]
+                if len(chunk) == MESH_FRAME:
                     self.player.add(s.id, chunk)
 
     def on_rx_end(self, s):
@@ -422,28 +505,22 @@ class Gateway(Listener):
             self.player.end_stream(s.id)
 
     def on_message(self, m):
-        try:
-            text = m.payload.decode("utf-8", "replace")
-        except Exception:
-            text = repr(m.payload)
-        log.info("message from %s: %s", m.sender_name, text[:300])
+        log.info("message from %s: %s", m.sender_name, m.payload.decode("utf-8", "replace")[:300])
 
     def on_state_changed(self):
         n = self.node
         if n is None:
             return
-        st = n.server_status()
         name = n.server_name()
-        msg = f"online via {name}" if n.is_connected() and name else (st or "no server configured")
+        msg = f"online via {name}" if n.is_connected() and name else (n.server_status() or "no server configured")
         if getattr(self, "_last_state", None) != msg:
             self._last_state = msg
             log.info("server: %s", msg)
 
     def on_peers_changed(self):
-        if not self.cfg.verbose or self.node is None:
-            return
-        for p in self.node.peer_list():
-            log.debug("peer %s: %s", p.display_name, p.route)
+        if self.cfg.verbose and self.node is not None:
+            for p in self.node.peer_list():
+                log.debug("peer %s: %s", p.display_name, p.route)
 
     def log(self, msg: str):
         log.debug("mesh: %s", msg)
@@ -452,6 +529,7 @@ class Gateway(Listener):
     def status(self) -> dict:
         n = self.node
         peers = n.peer_list() if n else []
+        p = self.port
         return {
             "name": self.cfg.name,
             "version": __version__,
@@ -460,15 +538,22 @@ class Gateway(Listener):
             "server_status": n.server_status() if n else None,
             "links": n.link_count() if n else 0,
             "radio": {
-                "audio_ok": getattr(self, "audio_ok", False),
+                "link": self.cfg.radio_link,
+                "state": self.link.state,
+                "detail": self.link.detail,
+                "address": self.link.radio_ip,
+                "interface": self.link.iface,
                 "transmitting": self.player.active,
-                "receiving": self.keyer.active,
-                "level_dbfs": round(self.keyer.level, 1),
-                "audio": self.audio.describe(),
+                "receiving": self.rx.open,
+                "talker": self.rx.talker if self.rx.open else (self.player.talker if self.player.active else None),
+                "rx_level_dbfs": round(self.rx.level, 1),
+                "frames_from_radio": p.rx_frames if p else 0,
+                "frames_to_radio": p.tx_frames if p else 0,
+                "usrp": {k: v for k, v in self.radio_info.items() if k.startswith("usrp.")},
             },
-            "last_mesh_talker": self.last_rx[0] if self.last_rx else None,
-            "peers": [{"name": p.display_name, "online": p.online, "route": p.route,
-                       "in_talkgroup": p.in_talkgroup(self.tg.tag)} for p in peers],
+            "last_mesh_talker": self.last_mesh_talker,
+            "peers": [{"name": q.display_name, "online": q.online, "route": q.route,
+                       "in_talkgroup": q.in_talkgroup(self.tg.tag)} for q in peers],
         }
 
 
@@ -496,37 +581,31 @@ def serve_status(gw: Gateway, port: int):
     log.info("status page on http://0.0.0.0:%d/status", port)
 
 
-def show_levels(cfg: Config, seconds: float = 30):
-    """Prints the radio's audio level twice a second, to choose RX_THRESHOLD_DB: note the level
-    with the squelch closed and while someone talks, and pick a value in between."""
-    levels = []
-    be = SoundDeviceBackend(lambda f: levels.append(level_db(gain(f, cfg.rx_gain_db))), lambda: None,
-                            cfg.audio_device)
-    be.start()
-    print(f"Radio audio level (dBFS) for {seconds:.0f} s; RX_THRESHOLD_DB is {cfg.rx_threshold_db:.0f}. "
-          "Key up a radio nearby to see the level of a call.")
-    end = time.time() + seconds
-    while time.time() < end:
-        time.sleep(0.5)
-        chunk, levels[:] = list(levels), []
-        if chunk:
-            peak = max(chunk)
-            bar = "#" * max(0, int((peak + 80) / 2))
-            mark = "  <- above threshold" if peak >= cfg.rx_threshold_db else ""
-            print(f"{peak:6.1f} dBFS {bar}{mark}", flush=True)
-    be.stop()
+def find_radio(cfg: Config):
+    """--find-radio: what the gateway sees of the radio, without starting the mesh."""
+    from . import radiolink
+    print("Serial ports that look like a RadioFoundry radio:", radiolink.radio_serial_ports() or "none")
+    print("USB network adapters (cdc_ncm):", radiolink.radio_adapters() or "none")
+    for ifc, ip in radiolink.interfaces_v4():
+        r = radiolink.radio_ip_from_host(ip)
+        if r:
+            print(f"Radio link on {ifc}: us {ip}, radio {r}")
+            try:
+                c = debuglink.udp_client(r, cfg.debuglink_port)
+                v = c.request(debuglink.CMD_VERSION).decode("utf-8", "replace")
+                print("Radio firmware:", " ".join(v.split()))
+                kv = c.view(debuglink.VIEW_USRP)
+                print("USRP:", "built" if kv.get("usrp.built") != "0" else "NOT in this firmware", kv)
+            except Exception as e:
+                print("Debug link:", e)
 
 
 def main():
     cfg = Config.from_env()
     logging.basicConfig(level=logging.DEBUG if cfg.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
-    if "--list-devices" in sys.argv:
-        import sounddevice as sd
-        print(sd.query_devices())
-        return
-    if "--levels" in sys.argv:
-        show_levels(cfg)
+    if "--find-radio" in sys.argv:
+        find_radio(cfg)
         return
     problems = cfg.problems()
     if problems:
@@ -541,6 +620,8 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *a: stop.set())
     while not stop.wait(600):
-        log.info("alive: %s", json.dumps({k: v for k, v in gw.status().items() if k != "peers"}))
+        st = gw.status()
+        log.info("alive: server %s, radio %s (%s), %d peers", st["server"] or st["server_status"],
+                 st["radio"]["state"], st["radio"]["address"], len(st["peers"]))
     log.info("stopping")
     gw.stop()
