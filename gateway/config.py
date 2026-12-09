@@ -76,7 +76,15 @@ class Config:
     tx_gain_db: float = 0.0
     tx_timeout_s: float = 170.0
     tx_guard_ms: float = 300.0
-    status_port: int = 0
+    # web controller and TNC
+    web_listen: str = "0.0.0.0:8080"
+    web_password: str = ""
+    web_allow_nets: str = ""
+    tnc: bool = True
+    kiss_listen: str = "0.0.0.0:8001"
+    radio_http_port: int = 80
+    radio_rigctl_port: int = 4532
+    radio_kiss_port: int = 8001
     verbose: bool = False
 
     @classmethod
@@ -123,7 +131,19 @@ class Config:
                           ("tx_timeout_s", "TX_TIMEOUT_S"), ("tx_guard_ms", "TX_GUARD_MS")]:
             setattr(c, attr, _float(key, getattr(c, attr)))
         c.rx_bitrate = int(_float("RX_BITRATE", c.rx_bitrate))
-        c.status_port = int(_float("STATUS_PORT", c.status_port))
+        from .web import DEFAULT_ALLOW
+        c.web_listen = _env("WEB_LISTEN", c.web_listen)
+        if c.web_listen.isdigit():
+            c.web_listen = "0.0.0.0:" + c.web_listen
+        c.web_password = _env("WEB_PASSWORD")
+        c.web_allow_nets = _env("WEB_ALLOW_NETS", DEFAULT_ALLOW)
+        c.tnc = _bool("TNC", c.tnc)
+        c.kiss_listen = _env("KISS_LISTEN", c.kiss_listen)
+        if c.kiss_listen.isdigit():
+            c.kiss_listen = "0.0.0.0:" + c.kiss_listen
+        c.radio_http_port = int(_float("RADIO_HTTP_PORT", c.radio_http_port))
+        c.radio_rigctl_port = int(_float("RADIO_RIGCTL_PORT", c.radio_rigctl_port))
+        c.radio_kiss_port = int(_float("RADIO_KISS_PORT", c.radio_kiss_port))
         c.verbose = _bool("VERBOSE", c.verbose)
         return c
 

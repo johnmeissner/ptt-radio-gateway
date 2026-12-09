@@ -27,13 +27,13 @@ import struct
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
 
 from . import __version__, debuglink, usrp
 from .config import Config
 from .dsp import MESH_FRAME, MESH_RATE, Down, Up, gain, level_db
+from .radioctl import Rig, Tnc
 from .radiolink import RadioLink
 
 from mesh import Identity, Listener, MeshConfig, MeshKeys, MeshNode, ServerConfig, Talkgroup, Target  # noqa: E402
@@ -199,6 +199,10 @@ class RadioRx:
             if self.open:
                 self.close("radio keyed by the mesh")
             return
+        if not self.gw.bridge_rx:
+            if self.open:
+                self.close("radio -> mesh switched off")
+            return
         if not f.keyup or f.pcm is None:
             return
         now = time.monotonic()
@@ -360,6 +364,12 @@ class Gateway(Listener):
         self.node: MeshNode | None = None
         self.last_mesh_talker = None
         self.stop_ev = threading.Event()
+        # bridging, switchable from the web controller
+        self.bridge_tx = True    # mesh -> radio
+        self.bridge_rx = True    # radio -> mesh
+        self.rig = Rig(cfg.radio_rigctl_port)
+        self.tnc = Tnc(cfg.radio_kiss_port, cfg.tnc)
+        self.web = None
 
     # ------------------------------------------------------------------ setup
     def identity(self) -> Identity:
@@ -405,6 +415,15 @@ class Gateway(Listener):
         threading.Thread(target=self.port.receive_loop, name="usrp-rx", daemon=True).start()
         threading.Thread(target=self.port.tx_loop, name="usrp-tx", daemon=True).start()
         threading.Thread(target=self._supervise, name="radio-link", daemon=True).start()
+        if self.cfg.web_listen.lower() not in ("off", "", "false", "0"):
+            from .web import WebServer, parse_nets
+            self.web = WebServer(self, self.cfg)
+            self.web.start()
+            if self.cfg.kiss_listen.lower() not in ("off", "", "false", "0"):
+                try:
+                    self.tnc.serve_lan(self.cfg.kiss_listen, parse_nets(self.cfg.web_allow_nets))
+                except OSError as e:
+                    log.warning("KISS TNC for APRS programs on %s: %s", self.cfg.kiss_listen, e)
 
     def stop(self):
         self.stop_ev.set()
@@ -426,6 +445,8 @@ class Gateway(Listener):
                 return
             self.dl = debuglink.udp_client(ip, self.cfg.debuglink_port, timeout=0.5)
             self.port.set_radio(ip)
+            self.rig.set_radio(ip)
+            self.tnc.set_radio(ip)
             self._check_radio(first=True)
             fails = 0
             last_check = time.monotonic()
@@ -439,6 +460,10 @@ class Gateway(Listener):
                     if fails == 3:
                         log.warning("the radio doesn't answer on its debug link at %s", ip)
             self.port.set_radio(None)
+            self.rig.set_radio(None)
+            self.tnc.set_radio(None)
+            if self.web:
+                self.web.hub.drop()
             self.rx.close("radio link lost")
             self.player.drop_all()
             self.link.close()
@@ -475,6 +500,8 @@ class Gateway(Listener):
     def on_rx_start(self, s):
         ours = s.talkgroup is not None and s.talkgroup.tag == self.tg.tag
         if not ours and not (s.private and self.cfg.allow_private):
+            return
+        if not self.bridge_tx:
             return
         if self.rx.open:
             log.info("%s talks while the radio is receiving: not keying the radio", s.sender_name)
@@ -557,30 +584,6 @@ class Gateway(Listener):
         }
 
 
-def serve_status(gw: Gateway, port: int):
-    class H(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path.startswith("/healthz"):
-                body, ctype = b"ok\n", "text/plain"
-            elif self.path in ("/", "/status"):
-                body, ctype = json.dumps(gw.status(), indent=2).encode(), "application/json"
-            else:
-                self.send_error(404)
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *a):
-            pass
-
-    srv = ThreadingHTTPServer(("0.0.0.0", port), H)
-    threading.Thread(target=srv.serve_forever, name="status", daemon=True).start()
-    log.info("status page on http://0.0.0.0:%d/status", port)
-
-
 def find_radio(cfg: Config):
     """--find-radio: what the gateway sees of the radio, without starting the mesh."""
     from . import radiolink
@@ -614,8 +617,6 @@ def main():
         sys.exit(2)
     gw = Gateway(cfg)
     gw.start()
-    if cfg.status_port:
-        serve_status(gw, cfg.status_port)
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *a: stop.set())

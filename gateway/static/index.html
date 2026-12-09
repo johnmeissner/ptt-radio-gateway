@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Radio gateway</title>
+<style>
+:root{--bg:#0f1216;--card:#181c22;--line:#2a3038;--text:#e4e7eb;--mute:#8b95a1;--acc:#2f7de1;--tx:#e5484d;--rx:#30a46c;--warn:#f5a524}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px system-ui,sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line)}
+header h1{font-size:17px;margin:0;flex:1}header a{color:var(--mute);text-decoration:none;font-size:13px}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:14px;padding:14px 18px;max-width:1400px;margin:auto}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+section.wide{grid-column:1/-1}
+h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute);margin:0 0 10px;display:flex;align-items:center;gap:8px}
+h2 .sp{flex:1}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 14px;margin:0}dt{color:var(--mute)}dd{margin:0;overflow-wrap:anywhere}
+.pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;background:#262c34;color:var(--mute)}
+.pill.on{background:#123524;color:#6ee7a4}.pill.tx{background:#3b1416;color:#ff9b9e}.pill.rx{background:#123524;color:#6ee7a4}.pill.warn{background:#3a2a0d;color:#f5c26b}
+button,.btn{background:#262c34;border:1px solid #333b45;color:var(--text);border-radius:8px;padding:7px 12px;font-size:13px;cursor:pointer;text-decoration:none;display:inline-block}
+button:hover,.btn:hover{border-color:#4a5563}button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
+input[type=text],input[type=number]{background:var(--bg);color:var(--text);border:1px solid #2f3640;border-radius:8px;padding:7px 10px;font-size:13px}
+.switch{display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none}.switch input{width:36px;height:20px;accent-color:var(--acc)}
+.big{font-size:26px;font-variant-numeric:tabular-nums;letter-spacing:.02em}
+.meter{height:8px;background:#262c34;border-radius:4px;overflow:hidden;flex:1;min-width:120px}.meter>div{height:100%;background:var(--rx);width:0;transition:width .3s}
+.log{font:12px ui-monospace,Menlo,monospace;background:var(--bg);border:1px solid var(--line);border-radius:8px;height:260px;overflow:auto;padding:6px 8px}
+.log div{white-space:pre-wrap;word-break:break-all;padding:1px 0}.log .tx{color:#ffb3b5}.log time{color:var(--mute);margin-right:8px}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:5px 6px;border-bottom:1px solid var(--line);font-size:13px}th{color:var(--mute);font-weight:500}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#59616b;margin-right:6px}.dot.on{background:var(--rx)}
+iframe{width:100%;height:760px;border:1px solid var(--line);border-radius:10px;background:#000}
+.msg{color:var(--warn);font-size:12px;margin-top:6px;min-height:1em}
+</style></head><body>
+<header><h1 id="title">Radio gateway</h1><span class="pill" id="ver"></span><a href="/logout">Sign out</a></header>
+<main>
+<section>
+  <h2>Gateway</h2>
+  <dl>
+    <dt>Talkgroup</dt><dd id="tg">–</dd>
+    <dt>Server</dt><dd id="server">–</dd>
+    <dt>Radio link</dt><dd id="link">–</dd>
+    <dt>Now</dt><dd id="now"><span class="pill">idle</span></dd>
+    <dt>Last mesh talker</dt><dd id="last">–</dd>
+  </dl>
+  <div class="row">
+    <label class="switch"><input type="checkbox" id="btx"> Mesh → radio</label>
+    <label class="switch"><input type="checkbox" id="brx"> Radio → mesh</label>
+  </div>
+</section>
+
+<section>
+  <h2>Radio<span class="sp"></span><a class="btn" href="/panel" target="_blank" rel="noopener">Front panel ↗</a></h2>
+  <dl>
+    <dt>Zone</dt><dd id="zone">–</dd>
+    <dt>Channel</dt><dd id="chan">–</dd>
+    <dt>Frequency</dt><dd id="rfreq">–</dd>
+    <dt>Mode</dt><dd id="rmode">–</dd>
+    <dt>State</dt><dd id="rstate">–</dd>
+    <dt>Battery</dt><dd id="batt">–</dd>
+  </dl>
+  <div class="row">
+    <button onclick="radio({step_zone:-1})">◀ Zone</button><button onclick="radio({step_zone:1})">Zone ▶</button>
+    <button onclick="radio({step_channel:-1})">◀ Channel</button><button onclick="radio({step_channel:1})">Channel ▶</button>
+  </div>
+  <div class="msg" id="radiomsg"></div>
+</section>
+
+<section>
+  <h2>Rig control</h2>
+  <div class="big" id="freq">–</div>
+  <div class="row"><span id="mode" class="pill">–</span><span id="dcd" class="pill">squelch closed</span>
+    <div class="meter" title="Signal"><div id="smeter"></div></div><span id="sval" style="color:var(--mute);font-size:12px"></span></div>
+  <div class="row">
+    <input type="number" id="fset" step="0.0025" placeholder="MHz" style="width:130px" aria-label="Frequency in MHz">
+    <button class="primary" onclick="setFreq()">Tune VFO</button>
+    <button onclick="rig({mode:'FMN',passband:12500})">FM narrow</button><button onclick="rig({mode:'FM',passband:25000})">FM wide</button>
+  </div>
+  <div class="msg" id="rigmsg"></div>
+</section>
+
+<section class="wide">
+  <h2>TNC · APRS<span class="sp"></span><span id="tncst" class="pill">–</span>
+    <label class="switch" style="text-transform:none;letter-spacing:0"><input type="checkbox" id="tncen"> Connect</label></h2>
+  <div class="log" id="tlog" aria-live="polite"></div>
+  <div class="row">
+    <input type="text" id="tsend" placeholder="N0CALL-9>APRS,WIDE1-1:>Status text" style="flex:1;min-width:240px" aria-label="Packet to send, TNC2 format">
+    <button class="primary" onclick="tncSend()">Send</button>
+  </div>
+  <div class="msg" id="tncmsg"></div>
+  <div style="color:var(--mute);font-size:12px;margin-top:4px" id="tlan"></div>
+</section>
+
+<section class="wide">
+  <h2>Peers</h2>
+  <table><thead><tr><th>Name</th><th>Connected</th><th>In talkgroup</th></tr></thead><tbody id="peers"></tbody></table>
+</section>
+
+<section class="wide">
+  <h2>Front panel<span class="sp"></span><button id="pbtn" onclick="togglePanel()">Show</button></h2>
+  <div id="pbox"></div>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function api(path,body){
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Gateway':'1'},body:JSON.stringify(body)});
+  if(r.status===401){location='/login?next=/';return {}}
+  const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j;
+}
+const flash=(id,t)=>{$(id).textContent=t;if(t)setTimeout(()=>{if($(id).textContent===t)$(id).textContent=''},5000)};
+async function radio(b){try{await api('/gateway/api/radio',b);flash('radiomsg','')}catch(e){flash('radiomsg',e.message)}}
+async function rig(b){try{await api('/gateway/api/rig',b);flash('rigmsg','')}catch(e){flash('rigmsg',e.message)}}
+function setFreq(){const v=parseFloat($('fset').value);if(v>0)rig({freq_mhz:v})}
+async function tncSend(){const t=$('tsend').value.trim();if(!t)return;try{await api('/gateway/api/tnc',{send:t});$('tsend').value='';flash('tncmsg','')}catch(e){flash('tncmsg',e.message)}}
+$('btx').onchange=()=>api('/gateway/api/bridge',{tx:$('btx').checked}).catch(e=>alert(e.message));
+$('brx').onchange=()=>api('/gateway/api/bridge',{rx:$('brx').checked}).catch(e=>alert(e.message));
+$('tncen').onchange=()=>api('/gateway/api/tnc',{enabled:$('tncen').checked}).catch(e=>alert(e.message));
+$('tsend').onkeydown=e=>{if(e.key==='Enter')tncSend()};$('fset').onkeydown=e=>{if(e.key==='Enter')setFreq()};
+function togglePanel(){const b=$('pbox');if(b.firstChild){b.innerHTML='';$('pbtn').textContent='Show'}else{b.innerHTML='<iframe src="/panel" title="Radio front panel"></iframe>';$('pbtn').textContent='Hide'}}
+const mhz=hz=>hz?(hz/1e6).toFixed(5).replace(/0{1,2}$/,'')+' MHz':'–';
+
+async function poll(){
+  let s;try{const r=await fetch('/gateway/api/status');if(r.status===401){location='/login?next=/';return}s=await r.json()}catch(e){return}
+  const g=s.gateway,r=g.radio;
+  document.title=g.name+' · gateway';$('title').textContent=g.name;$('ver').textContent=g.version;
+  $('tg').textContent=g.talkgroup;$('server').textContent=g.server?('online via '+g.server):(g.server_status||'no server');
+  $('link').innerHTML=r.state==='up'?`<span class="pill on">up</span> ${esc(r.address)}${r.interface?' on '+esc(r.interface):''}`:`<span class="pill warn">${esc(r.state)}</span> ${esc(r.detail)}`;
+  $('now').innerHTML=r.transmitting?`<span class="pill tx">TX</span> ${esc(r.talker)}`:r.receiving?`<span class="pill rx">RX</span> ${esc(r.talker)}`:'<span class="pill">idle</span>';
+  $('last').textContent=g.last_mesh_talker||'–';
+  if(document.activeElement!==$('btx'))$('btx').checked=s.bridge.tx;if(document.activeElement!==$('brx'))$('brx').checked=s.bridge.rx;
+  const k=s.rig;
+  if(k.ok){$('freq').textContent=mhz(k.freq_hz);$('mode').textContent=k.mode+(k.passband?' '+(k.passband/1000)+' kHz':'');
+    $('dcd').className='pill'+(k.dcd?' rx':'');$('dcd').textContent=k.dcd?'squelch open':'squelch closed';
+    const db=k.strength_db_over_s9;if(db!=null){const pct=Math.max(0,Math.min(100,(db+54)/94*100));$('smeter').style.width=pct+'%';
+      $('sval').textContent=db>=0?'S9+'+db+' dB':'S'+Math.max(0,Math.round(9+db/6))}}
+  else{$('freq').textContent='–';$('rigmsg').textContent=k.error||''}
+  const t=s.tnc;$('tncst').className='pill'+(t.connected?' on':t.enabled?' warn':'');
+  $('tncst').textContent=t.connected?'connected':t.enabled?('not connected'+(t.error?': '+t.error:'')):'off';
+  if(document.activeElement!==$('tncen'))$('tncen').checked=t.enabled;
+  $('tlan').textContent=t.lan_listen&&t.lan_listen!=='off'?`APRS programs (APRSdroid, Xastir, YAAC): KISS over TCP at ${location.hostname}:${t.lan_listen.split(':').pop()} · ${t.lan_clients} connected · ${t.frames_in} in / ${t.frames_out} out`:'';
+  $('peers').innerHTML=(g.peers||[]).sort((a,b)=>(b.online-a.online)||a.name.localeCompare(b.name)).map(p=>
+    `<tr><td><span class="dot ${p.online?'on':''}"></span>${esc(p.name)}</td><td>${esc(p.route)}</td><td>${p.in_talkgroup?'yes':''}</td></tr>`).join('')||'<tr><td colspan=3 style="color:var(--mute)">No peers yet</td></tr>';
+}
+async function radioStatus(){
+  try{const r=await fetch('/status');if(!r.ok)throw 0;const j=await r.json();
+    $('zone').textContent=j.zone_name!=null?j.zone_name:(j.vfo?'VFO':'–');$('chan').textContent=j.channel!=null?((j.channel_number!=null?j.channel_number+' · ':'')+j.channel):'–';
+    $('rfreq').textContent=j.rx_hz?mhz(j.rx_hz)+(j.tx_hz&&j.tx_hz!==j.rx_hz?' (TX '+mhz(j.tx_hz)+')':''):'–';
+    $('rmode').textContent=(j.mode||'').toUpperCase()+(j.dmr?` · TS${j.dmr.ts} CC${j.dmr.cc} → ${j.dmr.target}`:'')+(j.power?' · '+j.power:'');
+    $('rstate').textContent=(j.state||'–')+(j.rssi_dbm!=null?` · ${j.rssi_dbm} dBm`:'');$('batt').textContent=j.battery_pct!=null?j.battery_pct+'%':(j.supply_mv?j.supply_mv/1000+' V':'–');
+  }catch(e){['zone','chan','rfreq','rmode','rstate','batt'].forEach(i=>$(i).textContent='–')}
+}
+let after=0;
+async function tncPoll(){
+  try{const r=await fetch('/gateway/api/tnc?after='+after);const j=await r.json();const box=$('tlog');const stick=box.scrollTop+box.clientHeight>=box.scrollHeight-8;
+    for(const p of j.packets){after=p.id;const d=document.createElement('div');d.className=p.dir;
+      d.innerHTML=`<time>${new Date(p.t*1000).toLocaleTimeString()}</time>${p.dir==='tx'?'⇧ ':''}${esc(p.text)}`;box.appendChild(d)}
+    while(box.childNodes.length>300)box.removeChild(box.firstChild);if(stick)box.scrollTop=box.scrollHeight;
+  }catch(e){}
+}
+poll();radioStatus();tncPoll();setInterval(poll,1000);setInterval(radioStatus,2000);setInterval(tncPoll,1500);
+</script></body></html>

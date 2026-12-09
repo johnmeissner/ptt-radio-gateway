@@ -23,7 +23,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import opuslib  # noqa: E402
 
-from gateway import debuglink, usrp  # noqa: E402
+import gzip  # noqa: E402
+import http.client  # noqa: E402
+import json  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+
+from gateway import ax25, debuglink, usrp, ws  # noqa: E402
 from gateway.config import Config  # noqa: E402
 from gateway.dsp import MESH_FRAME, MESH_RATE, Down, Up, frames_of, level_db, tone  # noqa: E402
 from gateway.gateway import Gateway, pack, unpack  # noqa: E402
@@ -164,6 +169,189 @@ class SimRadio:
             return [p for t, p in self.tx_frames if t >= t0]
 
 
+class SimRadioServices:
+    """The radio's TCP services on its link: HTTP (front panel page, /status, /keys.json, /ws taking one client),
+    rigctld and the KISS TNC."""
+
+    PACKET = "W1AW-9>APDR15,WIDE1-1*:!4151.00N/07240.00W>Sim radio"
+
+    def __init__(self):
+        self.hosts = []            # Host headers the radio saw
+        self.ws_conns = 0
+        self.ws_busy = False
+        self.ws_cmds = []
+        self.rig_cmds = []
+        self.freq = 146520000
+        self.kiss_frames = []      # AX.25 frames the TNC got from the host
+        self.kiss_socks = []
+        sim = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                sim.hosts.append(self.headers.get("Host"))
+                if self.path == "/ws":
+                    return self.ws()
+                if self.path == "/":
+                    body, ct, enc = gzip.compress(b"<html><body><h1>radio panel</h1></body></html>"), "text/html", "gzip"
+                elif self.path == "/status":
+                    body, ct, enc = json.dumps({"state": "idle", "zone_name": "Home", "channel": "Simplex",
+                                                "channel_number": 3, "rx_hz": sim.freq, "mode": "fm"}).encode(), \
+                        "application/json", None
+                elif self.path == "/keys.json":
+                    body, ct, enc = b'{"ptt":21,"up":5}', "application/json", None
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", ct)
+                if enc:
+                    self.send_header("Content-Encoding", enc)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def ws(self):
+                if sim.ws_busy:
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                sim.ws_busy = True
+                sim.ws_conns += 1
+                self.send_response(101)
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", ws.accept_key(self.headers["Sec-WebSocket-Key"]))
+                self.end_headers()
+                self.wfile.flush()
+                c = self.connection
+                c.sendall(ws.frame(ws.TEXT, b'{"hello":1,"proto":1,"control":true,"keys":[5,21],"ptt":21}'))
+                c.sendall(ws.frame(ws.TEXT, b'{"state":"idle","zone":0,"pos":2}'))
+                try:
+                    while True:
+                        op, data = ws.read_frame(c)
+                        if op == ws.CLOSE:
+                            break
+                        t = data.decode()
+                        sim.ws_cmds.append(t)
+                        if t == "s1":
+                            c.sendall(ws.frame(ws.BINARY, b"S\x02\x00\x00\xff\xff\x00\x00\x0f\x01"))
+                        elif t == "a1":
+                            c.sendall(ws.frame(ws.BINARY, b"A\x00" + bytes(320)))
+                except (OSError, ConnectionError):
+                    pass
+                sim.ws_busy = False
+                self.close_connection = True
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.http.daemon_threads = True
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.rig = socket.socket()
+        self.rig.bind(("127.0.0.1", 0))
+        self.rig.listen(4)
+        threading.Thread(target=self._rig_loop, daemon=True).start()
+        self.kiss = socket.socket()
+        self.kiss.bind(("127.0.0.1", 0))
+        self.kiss.listen(4)
+        threading.Thread(target=self._kiss_loop, daemon=True).start()
+
+    def _rig_loop(self):
+        while True:
+            c, _ = self.rig.accept()
+            threading.Thread(target=self._rig_client, args=(c,), daemon=True).start()
+
+    def _rig_client(self, c):
+        f = c.makefile("rw", newline="\n")
+        for line in f:
+            line = line.strip()
+            self.rig_cmds.append(line)
+            if line == "f":
+                f.write(f"{self.freq}\n")
+            elif line == "m":
+                f.write("FM\n12500\n")
+            elif line == "\\get_dcd":
+                f.write("0\n")
+            elif line == "l STRENGTH":
+                f.write("-20\n")
+            elif line.startswith("F "):
+                self.freq = int(line[2:])
+                f.write("RPRT 0\n")
+            elif line.startswith("M "):
+                f.write("RPRT 0\n")
+            else:
+                f.write("RPRT -4\n")
+            f.flush()
+
+    def _kiss_loop(self):
+        while True:
+            c, _ = self.kiss.accept()
+            for old in self.kiss_socks:     # one client at a time, as the radio
+                old.close()
+            self.kiss_socks = [c]
+            c.sendall(ax25.kiss_encode(ax25.tnc2_to_ax25(self.PACKET)))
+            threading.Thread(target=self._kiss_client, args=(c,), daemon=True).start()
+
+    def _kiss_client(self, c):
+        dec = ax25.KissDecoder()
+        try:
+            while True:
+                d = c.recv(4096)
+                if not d:
+                    break
+                self.kiss_frames += [f for t, f in dec.feed(d)]
+        except OSError:
+            pass
+
+    def heard(self, tnc2: str):
+        for c in list(self.kiss_socks):
+            c.sendall(ax25.kiss_encode(ax25.tnc2_to_ax25(tnc2)))
+
+
+class Web:
+    """A browser: cookie, JSON API, WebSocket."""
+
+    def __init__(self, port):
+        self.port, self.cookie = port, ""
+
+    def req(self, method, path, body=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        h = {"Cookie": self.cookie} if self.cookie else {}
+        h.update(headers or {})
+        c.request(method, path, body=body, headers=h)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r, data
+
+    def login(self, pw):
+        r, _ = self.req("POST", "/login", f"password={pw}&next=/",
+                        {"Content-Type": "application/x-www-form-urlencoded"})
+        sc = r.getheader("Set-Cookie") or ""
+        if sc.startswith("gwsid=") and "Max-Age=0" not in sc:
+            self.cookie = sc.split(";")[0]
+        return r
+
+    def api(self, path, obj):
+        r, d = self.req("POST", path, json.dumps(obj), {"Content-Type": "application/json", "X-Gateway": "1"})
+        return r.status, json.loads(d or b"{}")
+
+    def get_json(self, path):
+        r, d = self.req("GET", path)
+        return json.loads(d)
+
+    def ws(self):
+        s = ws.client_connect("127.0.0.1", self.port, headers={"Cookie": self.cookie})
+        s.settimeout(3)
+        return s
+
+
 class Phone(Listener):
     def __init__(self, name, servers=(), statics=()):
         self.name = name
@@ -294,6 +482,13 @@ def main():
         print("SKIP end-to-end:", e)
         return 1 if failures else 0
     radio = SimRadio()
+    svc = SimRadioServices()
+    web_port, kiss_port = free_port(), free_port()
+    os.environ.update({"RADIO_HTTP_PORT": str(svc.http.server_address[1]),
+                       "RADIO_RIGCTL_PORT": str(svc.rig.getsockname()[1]),
+                       "RADIO_KISS_PORT": str(svc.kiss.getsockname()[1]),
+                       "WEB_LISTEN": f"127.0.0.1:{web_port}", "WEB_PASSWORD": "s3cret",
+                       "KISS_LISTEN": f"127.0.0.1:{kiss_port}"})
     os.environ.update({"MESH_KEY": MESH, "TALKGROUP_NAME": TG_NAME, "TALKGROUP_KEY": TG_KEY, "SERVERS": server,
                        "GATEWAY_NAME": "Radio Gateway", "LAN_DISCOVERY": "false", "UDP_PORT": "0",
                        "RADIO_LINK": "udp", "RADIO_IP": "127.0.0.1", "USRP_RADIO_PORT": str(radio.usrp_port),
@@ -391,6 +586,122 @@ def main():
                 evs.append(remote.events.get())
             assert not any(e.startswith("RX Radio Gateway") for e in evs), f"gateway sent its own TX back: {evs}"
 
+
+        def web_login():
+            w = Web(web_port)
+            r, _ = w.req("GET", "/")
+            assert r.status == 302 and r.getheader("Location").startswith("/login"), r.status
+            r, _ = w.req("GET", "/gateway/api/status")
+            assert r.status == 401, r.status
+            w.login("wrong")
+            assert not w.cookie, "wrong password accepted"
+            w.login("s3cret")
+            assert w.cookie, "no session cookie"
+            r, d = w.req("GET", "/")
+            assert r.status == 200 and b"Radio gateway" in d, r.status
+            r, d = w.req("GET", "/healthz")
+            assert r.status == 200
+
+        def web_proxy():
+            w = Web(web_port)
+            w.login("s3cret")
+            r, d = w.req("GET", "/panel")
+            assert r.status == 200 and b"radio panel" in d and b"Gateway</a>" in d, d[:200]
+            assert set(svc.hosts) == {"127.0.0.1"}, f"radio saw Host {set(svc.hosts)}"
+            st = w.get_json("/status")
+            assert st["zone_name"] == "Home" and st["channel_number"] == 3, st
+            r, d = w.req("GET", "/keys.json")
+            assert json.loads(d)["ptt"] == 21
+
+        def web_panel_shared():
+            w = Web(web_port)
+            w.login("s3cret")
+            a, b = w.ws(), w.ws()
+            for c in (a, b):
+                op, d = ws.read_frame(c)
+                assert op == ws.TEXT and b'"hello"' in d, d
+            a.sendall(ws.frame(ws.TEXT, b"s1", mask=True))
+            while True:
+                op, d = ws.read_frame(a)
+                if op == ws.BINARY:
+                    assert d[:1] == b"S"
+                    break
+            a.sendall(ws.frame(ws.TEXT, b"d5", mask=True))
+            wait_for(lambda: "d5" in svc.ws_cmds, 3, "key down reached the radio")
+            assert svc.ws_conns == 1, f"{svc.ws_conns} connections to the radio (one shared expected)"
+            a.close()      # closed with the key held
+            wait_for(lambda: "u5" in svc.ws_cmds, 3, "held key released when its page closed")
+            b.sendall(ws.frame(ws.TEXT, b"a1", mask=True))
+            while True:
+                op, d = ws.read_frame(b)
+                if op == ws.BINARY and d[:1] == b"A":
+                    break
+            b.close()
+            # cross-site WebSocket refused
+            try:
+                bad = ws.client_connect("127.0.0.1", web_port, headers={"Cookie": w.cookie}, host_header="127.0.0.1")
+                bad.close()
+            except ConnectionError:
+                raise AssertionError("same-origin WebSocket refused")
+            s2 = socket.create_connection(("127.0.0.1", web_port))
+            s2.sendall(("GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                        f"Origin: http://evil.example\r\nCookie: {w.cookie}\r\n\r\n").encode())
+            assert b" 403 " in s2.recv(200), "cross-site WebSocket accepted"
+            s2.close()
+
+        def web_rig_and_radio():
+            w = Web(web_port)
+            w.login("s3cret")
+            wait_for(lambda: w.get_json("/gateway/api/status")["rig"].get("freq_hz") == 146520000, 5, "rig status")
+            code, j = w.api("/gateway/api/rig", {"freq_mhz": 147.555})
+            assert code == 200 and j["ok"], j
+            assert "F 147555000" in svc.rig_cmds, svc.rig_cmds[-5:]
+            r, _ = w.req("POST", "/gateway/api/rig", json.dumps({"freq_mhz": 146.52}),
+                         {"Content-Type": "application/json"})
+            assert r.status == 403, "request without the X-Gateway header accepted"
+            code, j = w.api("/gateway/api/radio", {"step_channel": 1})
+            assert code == 200, j
+            wait_for(lambda: "step?channel=1" in svc.ws_cmds, 3, "channel step reached the radio")
+
+        def web_tnc():
+            w = Web(web_port)
+            w.login("s3cret")
+            wait_for(lambda: any(p["text"] == SimRadioServices.PACKET
+                                 for p in w.get_json("/gateway/api/tnc?after=0")["packets"]), 8, "packet from the TNC")
+            line = "N0CALL-9>APRS,WIDE1-1:>Gateway test"
+            code, j = w.api("/gateway/api/tnc", {"send": line})
+            assert code == 200, j
+            wait_for(lambda: any(ax25.ax25_to_tnc2(f) == line for f in svc.kiss_frames), 3, "packet sent to the TNC")
+            code, j = w.api("/gateway/api/tnc", {"send": "not a packet"})
+            assert code == 409, j
+            # an APRS program on the LAN
+            k = socket.create_connection(("127.0.0.1", kiss_port), timeout=3)
+            time.sleep(0.3)
+            svc.heard("K1ABC>APRS:>Heard on the air")
+            dec = ax25.KissDecoder()
+            got = []
+            end = time.time() + 3
+            while not got and time.time() < end:
+                got = [ax25.ax25_to_tnc2(f) for t, f in dec.feed(k.recv(4096))]
+            assert got == ["K1ABC>APRS:>Heard on the air"], got
+            k.sendall(ax25.kiss_encode(ax25.tnc2_to_ax25("N0CALL>APRS:>from an APRS program")))
+            wait_for(lambda: any(ax25.ax25_to_tnc2(f) == "N0CALL>APRS:>from an APRS program" for f in svc.kiss_frames),
+                     3, "LAN KISS client's packet reached the radio")
+            k.close()
+
+        def web_bridge_switch():
+            w = Web(web_port)
+            w.login("s3cret")
+            code, j = w.api("/gateway/api/bridge", {"tx": False})
+            assert code == 200 and j["tx"] is False, j
+            time.sleep(0.5)
+            k0 = radio.keyups
+            remote.talk(0.6, 600)
+            time.sleep(0.8)
+            assert radio.keyups == k0, "radio keyed with mesh -> radio off"
+            w.api("/gateway/api/bridge", {"tx": True})
+
         def status():
             s = gw.status()
             assert s["name"] == "Radio Gateway" and s["talkgroup"] == TG_NAME, s
@@ -410,6 +721,12 @@ def main():
         check("busy_channel", busy_channel)
         check("half_duplex", half_duplex)
         check("status", status)
+        check("web_login", web_login)
+        check("web_proxy", web_proxy)
+        check("web_panel_shared", web_panel_shared)
+        check("web_rig_and_radio", web_rig_and_radio)
+        check("web_tnc", web_tnc)
+        check("web_bridge_switch", web_bridge_switch)
     finally:
         for n in (remote.node, local.node):
             n.stop()

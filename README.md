@@ -14,7 +14,8 @@ USB cable. The firmware handles the radio side:
   local network find it by themselves; phones that can only reach the gateway still talk to
   everyone on the coordination servers, and the other way round.
 
-No VOX, no audio levels to tune, no separate audio cable. It runs in Docker on any Linux machine
+No VOX, no audio levels to tune, no separate audio cable. A web controller on the LAN gives the
+radio's front panel, rig control and its APRS TNC to any browser and APRS program. It runs in Docker on any Linux machine
 with a USB port (Raspberry Pi included: amd64, arm64 and armv7 images), configured by one `.env`
 file.
 
@@ -106,16 +107,43 @@ With `RELAY=true` (default) the gateway passes traffic between those phones and 
 apps' peer list shows the gateway's route, e.g. "Local network (direct)" or "Through server PTT 1 →
 ptt2".
 
+## Web controller
+
+Open `http://<gateway host>:8080/` from any device on the LAN (or over NetBird). The password is
+`WEB_PASSWORD`; if that's blank, one is generated, printed in the log and kept in the data volume
+(`docker compose exec gateway cat /data/web_password`).
+
+- **Dashboard:**
+  - **Gateway:** server, radio link and who is talking, with switches for mesh → radio and
+    radio → mesh (for example, to stop bridging without stopping the container).
+  - **Radio:** zone, channel, frequency, mode, state and battery, with zone and channel step
+    buttons.
+  - **Rig control:** the frequency, mode, squelch and S-meter, from the radio's rigctld. You can
+    tune the VFO to a frequency and set FM narrow or wide.
+  - **TNC / APRS:** packets the radio hears and sends. You can send a packet in TNC2 form
+    (`N0CALL-9>APRS,WIDE1-1:>text`); the radio checks the callsign and rate as usual.
+  - **Peers:** how each one is connected.
+- **Front panel** (`/panel`, or Show on the dashboard): the radio's own web control page. It has
+  the live screen, every key (clickable and from the keyboard), a hold-to-talk PTT, Listen with
+  volume, and the encoder.
+  - The radio takes keys and PTT only from the computer it's plugged into. The gateway is that
+    computer, so the panel works from anywhere on the LAN.
+  - The radio allows one web control connection; the gateway holds it and shares it, so several
+    people can have the panel open at once. A key held in a page that closes is released.
+- **KISS TNC on the LAN** (`KISS_LISTEN`, port 8001): APRS programs (APRSdroid, Xastir, YAAC,
+  Dire Wolf clients) connect to the gateway as a network TNC. They hear what the radio hears and
+  send through it. Several can connect at once (the radio itself takes one).
+
+Access is limited to `WEB_ALLOW_NETS` (private networks and NetBird by default). Logins last 30
+days. Changes go through same-origin requests only. The TNC needs **KISS on USB** on in the
+radio's APRS menu.
+
 ## Monitoring
 
 - **Logs:** the radio link, the server connection, every transmission both ways, and a status line
   every 10 minutes.
-- **Status page:** with `STATUS_PORT=8090`, `http://<host>:8090/status` returns JSON with:
-  - the radio link and its address, and who is talking now;
-  - frame counters and the radio's own USRP counters;
-  - the server, and the peers with how each is reached.
-
-  `/healthz` returns `ok`.
+- **Status:** the dashboard, or `/gateway/api/status` (JSON, logged in). `/healthz` returns `ok`
+  without a login.
 
 ## Several gateways on one machine
 
@@ -145,7 +173,10 @@ phone on the server and a phone that reaches only the gateway. They check:
 - relaying between local and remote phones;
 - busy-channel lockout;
 - half duplex;
-- the status report.
+- the status report;
+- the web controller: login, the proxied panel, the shared front-panel connection (held keys
+  released), rig control, zone and channel steps, cross-site refusal, the TNC both ways
+  (including a LAN KISS client) and the bridge switches.
 
 Every push builds the image. Pushes to `main` also publish it to
 `ghcr.io/johnmeissner/ptt-radio-gateway` and create a release listing the changes. Running the
