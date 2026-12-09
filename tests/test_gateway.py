@@ -94,6 +94,10 @@ class SimRadio:
         self.unkeys = 0
         self.call = {"call.src": "0"}
         self.receiving = False
+        self.radio_ops = []              # (op, payload) RADIO requests
+        self.dmr = {"mode": "fm", "cc": 1, "ts": 1, "target": 9, "private": 0, "vfo": 0, "power": "High",
+                    "refuse": False}
+        self.hotspot = False
         self.lock = threading.Lock()
         threading.Thread(target=self._usrp_loop, daemon=True).start()
         threading.Thread(target=self._dl_loop, daemon=True).start()
@@ -134,6 +138,47 @@ class SimRadio:
                     kv = self.call
                 elif cmd == debuglink.CMD_GET_VIEW and payload[:1] == bytes([debuglink.VIEW_USRP]):
                     kv = {"usrp.built": "1", "usrp.peer": "127.0.0.1", "usrp.rx_on": "1"}
+                elif cmd == debuglink.CMD_GET_VIEW and payload[:1] == bytes([debuglink.VIEW_CORE]):
+                    d = self.dmr
+                    kv = {"mode": d["mode"], "vfo": str(d["vfo"]), "zone_name": "Home", "channel_name": "Simplex",
+                          "channel_number": "3", "rx_hz": "146520000", "tx_hz": "146520000",
+                          "power_name": d["power"], "temporary": "1" if self.radio_ops else "0", "squelch": "3"}
+                elif cmd == debuglink.CMD_GET_VIEW and payload[:1] == bytes([debuglink.VIEW_DMR]):
+                    d = self.dmr
+                    kv = {"dmr.built": "1", "dmr.own_id": "3106001", "dmr.cc": str(d["cc"]), "dmr.ts": str(d["ts"]),
+                          "dmr.target_id": str(d["target"]), "dmr.target_private": str(d["private"]),
+                          "dmr.target_name": "Local" if d["target"] == 9 else "", "dmr.target_manual": "0"}
+                elif cmd == debuglink.CMD_GET_VIEW and payload[:1] == bytes([debuglink.VIEW_HOTSPOT]):
+                    kv = {"hostlink": "hotspot" if self.hotspot else "idle", "hs.running": "1" if self.hotspot else "0",
+                          "hs.rx_hz": "438800000", "hs.tx_hz": "438800000", "hs.cc": "1", "hs.receiving": "0",
+                          "hs.transmitting": "0", "hostlink.left": "none"}
+                elif cmd == debuglink.CMD_GET_VIEW and payload[:1] == bytes([debuglink.VIEW_CHANNEL]):
+                    kv = {"ch.color_code": "1", "ch.timeslot": "1", "ch.contact": "Local"}
+                elif cmd == debuglink.CMD_RADIO:
+                    op, args = payload[0], payload[1:]
+                    self.radio_ops.append((op, args))
+                    d = self.dmr
+                    status = b"\x07" if d["refuse"] or (self.hotspot and op != debuglink.RADIO_OP_HOTSPOT_EXIT) \
+                        else b"\x00"
+                    if op == debuglink.RADIO_OP_HOTSPOT_EXIT:
+                        self.hotspot = False
+                    if not d["refuse"]:
+                        if op == debuglink.RADIO_OP_MODE_CC_TS:
+                            if args[0] != 0xFF:
+                                d["mode"] = "dmr" if args[0] == 1 else "fm"
+                            if args[1] != 0xFF:
+                                d["cc"] = args[1]
+                            if args[2]:
+                                d["ts"] = args[2]
+                        elif op == debuglink.RADIO_OP_DMR_TARGET:
+                            v = int.from_bytes(args, "little")
+                            d["target"], d["private"] = v & 0xFFFFFF, (v >> 24) & 1
+                        elif op == debuglink.RADIO_OP_DMR_TARGET_CLEAR:
+                            d["target"], d["private"] = 9, 0
+                        elif op == debuglink.RADIO_OP_VFO_COPY:
+                            d["vfo"] = 1
+                    self.dl.sendto(debuglink.encode(cmd | 0x80, seq, status), src)
+                    continue
                 else:
                     self.dl.sendto(debuglink.encode(cmd | 0x80, seq, b"\x01"), src)
                     continue
@@ -702,6 +747,57 @@ def main():
             assert radio.keyups == k0, "radio keyed with mesh -> radio off"
             w.api("/gateway/api/bridge", {"tx": True})
 
+        def web_dmr():
+            w = Web(web_port)
+            w.login("s3cret")
+            st = w.get_json("/gateway/api/radio")
+            assert st["ok"] and st["mode"] == "fm" and st["color_code"] == 1 and st["talk_target"] == 9, st
+            code, j = w.api("/gateway/api/radio", {"mode": "dmr", "color_code": 7, "timeslot": 2, "talkgroup": 3100})
+            assert code == 200, j
+            assert (debuglink.RADIO_OP_MODE_CC_TS, bytes([1, 7, 2])) in radio.radio_ops, radio.radio_ops
+            assert (debuglink.RADIO_OP_DMR_TARGET, (3100).to_bytes(4, "little")) in radio.radio_ops
+            r = j["radio"]
+            assert r["mode"] == "dmr" and r["color_code"] == 7 and r["timeslot"] == 2 and r["talk_target"] == 3100, r
+            # private call, color code only (mode and slot kept)
+            code, j = w.api("/gateway/api/radio", {"color_code": 3, "talkgroup": 3106099, "private": True})
+            assert code == 200, j
+            assert (debuglink.RADIO_OP_MODE_CC_TS, bytes([0xFF, 3, 0])) in radio.radio_ops
+            assert (debuglink.RADIO_OP_DMR_TARGET, (3106099 | 1 << 24).to_bytes(4, "little")) in radio.radio_ops
+            assert j["radio"]["talk_private"] and j["radio"]["mode"] == "dmr", j["radio"]
+            code, j = w.api("/gateway/api/radio", {"target_clear": True, "vfo_copy": True})
+            assert code == 200 and j["radio"]["talk_target"] == 9 and j["radio"]["vfo"], j
+            code, j = w.api("/gateway/api/radio", {"power_step": -1, "volume": 8})
+            assert code == 200, j
+            assert (debuglink.RADIO_OP_POWER, b"\xff") in radio.radio_ops and (debuglink.RADIO_OP_VOLUME, b"\x08") in radio.radio_ops
+            for bad in ({"color_code": 16}, {"timeslot": 3}, {"mode": "p25x"}, {"talkgroup": 0}):
+                code, j = w.api("/gateway/api/radio", bad)
+                assert code in (400, 409), (bad, code, j)
+            radio.dmr["refuse"] = True
+            code, j = w.api("/gateway/api/radio", {"color_code": 2})
+            radio.dmr["refuse"] = False
+            assert code == 409 and "refused" in j["error"], j
+
+        def mmdvm_hotspot():
+            # the radio in MMDVM hotspot mode: shown, mesh audio not sent to it, changes explained, and left on request
+            w = Web(web_port)
+            w.login("s3cret")
+            radio.hotspot = True
+            wait_for(lambda: w.get_json("/gateway/api/radio")["hotspot"]["active"], 3, "dashboard shows hotspot mode")
+            st = w.get_json("/gateway/api/radio")
+            assert st["hotspot"]["rx_hz"] == 438800000 and st["hotspot"]["color_code"] == 1, st
+            wait_for(lambda: gw.status()["radio"]["hotspot"]["active"], 15, "gateway saw hotspot mode")
+            time.sleep(0.3)
+            k0 = radio.keyups
+            remote.talk(0.6, 600)
+            time.sleep(0.8)
+            assert radio.keyups == k0, "mesh audio sent to a radio in hotspot mode"
+            code, j = w.api("/gateway/api/radio", {"color_code": 5})
+            assert code == 409 and "hotspot" in j["error"], j
+            code, j = w.api("/gateway/api/radio", {"hotspot_exit": True})
+            assert code == 200 and not j["radio"]["hotspot"]["active"], j
+            assert (debuglink.RADIO_OP_HOTSPOT_EXIT, b"") in radio.radio_ops
+            assert not gw.hotspot["active"]
+
         def status():
             s = gw.status()
             assert s["name"] == "Radio Gateway" and s["talkgroup"] == TG_NAME, s
@@ -726,6 +822,8 @@ def main():
         check("web_panel_shared", web_panel_shared)
         check("web_rig_and_radio", web_rig_and_radio)
         check("web_tnc", web_tnc)
+        check("web_dmr", web_dmr)
+        check("mmdvm_hotspot", mmdvm_hotspot)
         check("web_bridge_switch", web_bridge_switch)
     finally:
         for n in (remote.node, local.node):

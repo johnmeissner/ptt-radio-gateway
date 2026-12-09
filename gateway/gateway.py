@@ -360,6 +360,7 @@ class Gateway(Listener):
         self.link = RadioLink(cfg)
         self.dl: debuglink.Client | None = None
         self.radio_info: dict = {}
+        self.hotspot: dict = {"active": False}
         self.decoders: dict = {}
         self.node: MeshNode | None = None
         self.last_mesh_talker = None
@@ -454,7 +455,7 @@ class Gateway(Listener):
                 if not self.link.alive():
                     log.warning("radio link lost (radio unplugged or restarted?): reconnecting")
                     break
-                if time.monotonic() - last_check > 30:
+                if time.monotonic() - last_check > 10:
                     last_check = time.monotonic()
                     fails = 0 if self._check_radio() else fails + 1
                     if fails == 3:
@@ -477,6 +478,7 @@ class Gateway(Listener):
                 log.warning("radio debug link at %s: %s (USRP audio may still work)", self.link.radio_ip, e)
             return False
         self.radio_info = kv
+        self.check_hotspot()
         if first:
             if kv.get("usrp.built") == "0":
                 log.error("this radio's firmware has no USRP audio (CONFIG_NET_USRP): the gateway can't carry "
@@ -485,6 +487,30 @@ class Gateway(Listener):
                 log.info("radio audio link ready (USRP): radio's peer %s, receive audio %s", kv.get("usrp.peer"),
                          "on" if kv.get("usrp.rx_on") == "1" else "off")
         return True
+
+    def check_hotspot(self):
+        """MMDVM hotspot mode takes the radio's modem: no gateway audio, no channel changes."""
+        try:
+            hs = debuglink.hotspot_state(self.dl)
+        except Exception:
+            return
+        was = self.hotspot.get("active")
+        self.hotspot = hs
+        if hs["active"] and not was:
+            log.warning("the radio is in MMDVM hotspot mode (a hotspot program drives it): it can't carry gateway "
+                        "audio or take channel / zone / frequency changes until hotspot mode ends%s",
+                        "" if self.cfg.hotspot_auto_exit else
+                        " (leave it from the dashboard, or set HOTSPOT_AUTO_EXIT=true)")
+            if self.cfg.hotspot_auto_exit:
+                self.leave_hotspot()
+        elif was and not hs["active"]:
+            log.info("the radio left MMDVM hotspot mode: gateway audio works again")
+
+    def leave_hotspot(self):
+        self.dl.radio_raw(debuglink.RADIO_OP_HOTSPOT_EXIT)
+        log.info("asked the radio to leave MMDVM hotspot mode")
+        time.sleep(0.3)
+        self.check_hotspot()
 
     def caller(self) -> str | None:
         """Who the radio is receiving (DMR caller), or None (FM, or not known)."""
@@ -508,6 +534,9 @@ class Gateway(Listener):
             return
         if self.port is None or self.port.radio is None:
             log.info("%s talks, but the radio isn't connected", s.sender_name)
+            return
+        if self.hotspot.get("active"):
+            log.info("%s talks, but the radio is in MMDVM hotspot mode: not transmitted", s.sender_name)
             return
         self.decoders[s.id] = opuslib.Decoder(MESH_RATE, 1)
         self.player.add_stream(s.id, s.sender_name + (" (private)" if s.private else ""))
@@ -577,6 +606,7 @@ class Gateway(Listener):
                 "frames_from_radio": p.rx_frames if p else 0,
                 "frames_to_radio": p.tx_frames if p else 0,
                 "usrp": {k: v for k, v in self.radio_info.items() if k.startswith("usrp.")},
+                "hotspot": self.hotspot,
             },
             "last_mesh_talker": self.last_mesh_talker,
             "peers": [{"name": q.display_name, "online": q.online, "route": q.route,

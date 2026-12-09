@@ -63,6 +63,7 @@ class Config:
     usrp_radio_port: int = 34001
     usrp_local_port: int = 32001
     debuglink_port: int = 3334
+    hotspot_auto_exit: bool = False
     caller_names: bool = True
     caller_name_format: str = "{gateway}: {caller}"
     # radio -> mesh
@@ -124,6 +125,7 @@ class Config:
         c.usrp_local_port = int(_float("USRP_LOCAL_PORT", c.usrp_local_port))
         c.debuglink_port = int(_float("DEBUGLINK_PORT", c.debuglink_port))
         c.caller_names = _bool("CALLER_NAMES", c.caller_names)
+        c.hotspot_auto_exit = _bool("HOTSPOT_AUTO_EXIT", c.hotspot_auto_exit)
         c.caller_name_format = _env("CALLER_NAME_FORMAT", c.caller_name_format)
 
         for attr, key in [("rx_hang_ms", "RX_HANG_MS"), ("rx_max_s", "RX_MAX_S"), ("rx_gain_db", "RX_GAIN_DB"),

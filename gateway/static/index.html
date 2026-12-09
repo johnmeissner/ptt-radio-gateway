@@ -3,7 +3,7 @@
 <title>Radio gateway</title>
 <style>
 :root{--bg:#0f1216;--card:#181c22;--line:#2a3038;--text:#e4e7eb;--mute:#8b95a1;--acc:#2f7de1;--tx:#e5484d;--rx:#30a46c;--warn:#f5a524}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px system-ui,sans-serif}
+[hidden]{display:none!important}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px system-ui,sans-serif}
 header{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line)}
 header h1{font-size:17px;margin:0;flex:1}header a{color:var(--mute);text-decoration:none;font-size:13px}
 main{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:14px;padding:14px 18px;max-width:1400px;margin:auto}
@@ -17,7 +17,7 @@ dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 14px;margin:0}dt{c
 button,.btn{background:#262c34;border:1px solid #333b45;color:var(--text);border-radius:8px;padding:7px 12px;font-size:13px;cursor:pointer;text-decoration:none;display:inline-block}
 button:hover,.btn:hover{border-color:#4a5563}button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
-input[type=text],input[type=number]{background:var(--bg);color:var(--text);border:1px solid #2f3640;border-radius:8px;padding:7px 10px;font-size:13px}
+select,input[type=text],input[type=number]{background:var(--bg);color:var(--text);border:1px solid #2f3640;border-radius:8px;padding:7px 10px;font-size:13px}
 .switch{display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none}.switch input{width:36px;height:20px;accent-color:var(--acc)}
 .big{font-size:26px;font-variant-numeric:tabular-nums;letter-spacing:.02em}
 .meter{height:8px;background:#262c34;border-radius:4px;overflow:hidden;flex:1;min-width:120px}.meter>div{height:100%;background:var(--rx);width:0;transition:width .3s}
@@ -60,6 +60,45 @@ iframe{width:100%;height:760px;border:1px solid var(--line);border-radius:10px;b
     <button onclick="radio({step_channel:-1})">◀ Channel</button><button onclick="radio({step_channel:1})">Channel ▶</button>
   </div>
   <div class="msg" id="radiomsg"></div>
+</section>
+
+<section>
+  <h2>DMR &amp; channel<span class="sp"></span><span id="dhs" class="pill warn" hidden>MMDVM hotspot</span><span id="dtemp" class="pill" hidden>temporary</span><span id="dvfo" class="pill" hidden>VFO</span></h2>
+  <div id="hsbox" hidden style="background:#2a2110;border:1px solid #5a4416;border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:13px">
+    <b>MMDVM hotspot mode.</b> A hotspot program drives the radio: no gateway audio and no channel, zone or frequency changes until it ends.
+    <div id="hsinfo" style="color:var(--mute);margin-top:4px"></div>
+    <div class="row"><button onclick="if(confirm('Leave MMDVM hotspot mode? The hotspot program loses the radio.'))dmr({hotspot_exit:true})">Leave hotspot mode</button></div>
+  </div>
+  <dl>
+    <dt>Mode</dt><dd id="dmode">–</dd>
+    <dt>Talk target</dt><dd id="dtarget">–</dd>
+    <dt>Color code · slot</dt><dd id="dccts">–</dd>
+    <dt>Channel's own</dt><dd id="dchan">–</dd>
+    <dt>Radio ID</dt><dd id="downid">–</dd>
+  </dl>
+  <div class="row">
+    <button onclick="dmr({mode:'fm'})">FM</button><button onclick="dmr({mode:'dmr'})">DMR</button>
+    <label>CC <select id="cc" aria-label="Color code"></select></label>
+    <label>Slot <select id="ts" aria-label="Timeslot"><option value="1">1</option><option value="2">2</option></select></label>
+  </div>
+  <div class="row">
+    <input type="number" id="tg" min="1" max="16777215" placeholder="Talkgroup or ID" style="width:150px" aria-label="Talkgroup or radio ID">
+    <label class="switch"><input type="checkbox" id="priv"> Private call</label>
+    <button class="primary" onclick="applyDmr()">Apply</button>
+  </div>
+  <div class="row">
+    <button onclick="dmr({target_clear:true})">Channel's talkgroup</button>
+    <button onclick="dmr({call_back:true})">Call back last caller</button>
+    <button onclick="dmr({vfo_copy:true})" title="Copy this channel to the VFO, so changes are kept">Channel → VFO</button>
+    <button id="vfob" onclick="dmr({vfo:!vfoOn})">VFO</button>
+  </div>
+  <div class="row">
+    <span style="color:var(--mute)">Power</span><button onclick="dmr({power_step:-1})">−</button><span id="dpow">–</span><button onclick="dmr({power_step:1})">+</button>
+    <span style="color:var(--mute);margin-left:10px">Volume</span><input type="range" id="vol" min="0" max="16" step="1" style="width:120px" aria-label="Volume">
+    <button onclick="dmr({volume:'knob'})" title="Give the volume back to the knob">Knob</button>
+  </div>
+  <div class="msg" id="dmrmsg"></div>
+  <div style="color:var(--mute);font-size:12px;margin-top:4px">On a channel, changes last until the channel changes; copy it to the VFO to keep them.</div>
 </section>
 
 <section>
@@ -107,6 +146,27 @@ async function api(path,body){
 }
 const flash=(id,t)=>{$(id).textContent=t;if(t)setTimeout(()=>{if($(id).textContent===t)$(id).textContent=''},5000)};
 async function radio(b){try{await api('/gateway/api/radio',b);flash('radiomsg','')}catch(e){flash('radiomsg',e.message)}}
+let vfoOn=false;
+for(let i=0;i<16;i++)$('cc').insertAdjacentHTML('beforeend',`<option value="${i}">${i}</option>`);
+async function dmr(b){try{const j=await api('/gateway/api/radio',b);flash('dmrmsg','');if(j.radio)showDmr(j.radio,true)}catch(e){flash('dmrmsg',e.message)}}
+function applyDmr(){const b={color_code:$('cc').value,timeslot:$('ts').value};const t=$('tg').value.trim();if(t){b.talkgroup=parseInt(t);b.private=$('priv').checked}dmr(b)}
+$('cc').onchange=()=>dmr({color_code:$('cc').value});$('ts').onchange=()=>dmr({timeslot:$('ts').value});
+$('vol').onchange=()=>dmr({volume:parseInt($('vol').value)});$('tg').onkeydown=e=>{if(e.key==='Enter')applyDmr()};
+function showDmr(d,force){
+  if(!d.ok){$('dmode').textContent=d.error||'–';return}
+  const busy=el=>!force&&document.activeElement===el;
+  $('dmode').textContent=(d.mode||'–').toUpperCase();
+  $('dtarget').textContent=d.talk_target?((d.talk_private?'Private ':'TG ')+d.talk_target+(d.talk_target_name?' · '+d.talk_target_name:'')+(d.talk_target_manual?' (set)':'')):'–';
+  $('dccts').textContent=d.color_code!==''&&d.color_code!=null?`CC ${d.color_code} · TS ${d.timeslot}`:'–';
+  $('dchan').textContent=(d.vfo?'VFO':((d.channel_number!=null&&d.channel_number!==''?d.channel_number+' · ':'')+(d.channel||'')))+(d.channel_color_code!==''&&d.channel_color_code!=null?` · CC ${d.channel_color_code} TS ${d.channel_timeslot}`:'')+(d.channel_contact?` · ${d.channel_contact}`:'');
+  $('downid').textContent=d.own_id||'–';$('dpow').textContent=d.power||'–';
+  const hs=d.hotspot||{};$('dhs').hidden=!hs.active;$('hsbox').hidden=!hs.active;
+  if(hs.active)$('hsinfo').textContent=`RX ${mhz(hs.rx_hz)} · TX ${mhz(hs.tx_hz)} · CC ${hs.color_code}`+(hs.transmitting||hs.receiving?` · ${hs.transmitting?'transmitting':'receiving'} ${hs.src} → ${hs.group?'TG ':''}${hs.dst}${hs.from_net?' (from network)':''}`:'');
+  $('dtemp').hidden=!d.temporary;$('dvfo').hidden=!d.vfo;vfoOn=d.vfo;$('vfob').textContent=d.vfo?'Back to channel':'VFO';
+  if(!busy($('cc'))&&d.color_code!==''&&d.color_code!=null)$('cc').value=d.color_code;
+  if(!busy($('ts'))&&d.timeslot)$('ts').value=d.timeslot;
+}
+async function dmrPoll(){try{const r=await fetch('/gateway/api/radio');showDmr(await r.json())}catch(e){}}
 async function rig(b){try{await api('/gateway/api/rig',b);flash('rigmsg','')}catch(e){flash('rigmsg',e.message)}}
 function setFreq(){const v=parseFloat($('fset').value);if(v>0)rig({freq_mhz:v})}
 async function tncSend(){const t=$('tsend').value.trim();if(!t)return;try{await api('/gateway/api/tnc',{send:t});$('tsend').value='';flash('tncmsg','')}catch(e){flash('tncmsg',e.message)}}
@@ -123,7 +183,7 @@ async function poll(){
   document.title=g.name+' · gateway';$('title').textContent=g.name;$('ver').textContent=g.version;
   $('tg').textContent=g.talkgroup;$('server').textContent=g.server?('online via '+g.server):(g.server_status||'no server');
   $('link').innerHTML=r.state==='up'?`<span class="pill on">up</span> ${esc(r.address)}${r.interface?' on '+esc(r.interface):''}`:`<span class="pill warn">${esc(r.state)}</span> ${esc(r.detail)}`;
-  $('now').innerHTML=r.transmitting?`<span class="pill tx">TX</span> ${esc(r.talker)}`:r.receiving?`<span class="pill rx">RX</span> ${esc(r.talker)}`:'<span class="pill">idle</span>';
+  $('now').innerHTML=(r.hotspot&&r.hotspot.active)?'<span class="pill warn">MMDVM hotspot</span> radio busy with a hotspot program':r.transmitting?`<span class="pill tx">TX</span> ${esc(r.talker)}`:r.receiving?`<span class="pill rx">RX</span> ${esc(r.talker)}`:'<span class="pill">idle</span>';
   $('last').textContent=g.last_mesh_talker||'–';
   if(document.activeElement!==$('btx'))$('btx').checked=s.bridge.tx;if(document.activeElement!==$('brx'))$('brx').checked=s.bridge.rx;
   const k=s.rig;
@@ -155,5 +215,5 @@ async function tncPoll(){
     while(box.childNodes.length>300)box.removeChild(box.firstChild);if(stick)box.scrollTop=box.scrollHeight;
   }catch(e){}
 }
-poll();radioStatus();tncPoll();setInterval(poll,1000);setInterval(radioStatus,2000);setInterval(tncPoll,1500);
+poll();radioStatus();tncPoll();dmrPoll();setInterval(poll,1000);setInterval(radioStatus,2000);setInterval(tncPoll,1500);setInterval(dmrPoll,2000);
 </script></body></html>

@@ -29,7 +29,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import ws
+from . import debuglink, ws
 
 log = logging.getLogger("gateway.web")
 
@@ -270,6 +270,7 @@ class WebServer:
         self.hub = PanelHub(gw, cfg.radio_http_port)
         self.fail_at: dict = {}
         self._rig_cache = (0.0, {})
+        self._radio_cache = (0.0, {})
 
     def _password(self) -> str:
         if self.cfg.web_password:
@@ -330,6 +331,22 @@ class WebServer:
                 exp = self.sessions.get(v)
                 return exp is not None and exp > time.time()
         return False
+
+    def radio_settings(self, fresh: bool = False) -> dict:
+        at, st = self._radio_cache
+        if fresh or time.time() - at > 1.0:
+            dl = self.gw.dl if self.gw.link.state == "up" else None
+            if dl is None:
+                st = {"ok": False, "error": "radio not connected"}
+            else:
+                try:
+                    st = dict(debuglink.radio_settings(dl), ok=True)
+                    st["hotspot"] = debuglink.hotspot_state(dl)
+                    self.gw.hotspot = st["hotspot"]
+                except (OSError, debuglink.DebugLinkError) as e:
+                    st = {"ok": False, "error": f"radio debug link: {e}"}
+            self._radio_cache = (time.time(), st)
+        return st
 
     def rig_status(self) -> dict:
         at, st = self._rig_cache
@@ -418,6 +435,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._websocket()
         if path == "/gateway/api/status":
             return self._json(self._status())
+        if path == "/gateway/api/radio":
+            return self._json(self.srv.radio_settings())
         if path == "/gateway/api/tnc":
             after = int((parse_qs(urlsplit(self.path).query).get("after") or ["0"])[0] or 0)
             return self._json({"packets": self.srv.gw.tnc.since(after)})
@@ -456,17 +475,18 @@ class _Handler(BaseHTTPRequestHandler):
                 bad = [v for v in out.values() if v != "RPRT 0"]
                 return self._json({"result": out, "ok": not bad}, 200 if not bad else 409)
             if path == "/gateway/api/radio":
+                cmd = None
                 if "step_channel" in req:
                     cmd = f"step?channel={int(req['step_channel'])}"
                 elif "step_zone" in req:
                     cmd = f"step?zone={int(req['step_zone'])}"
                 elif "zone" in req:
                     cmd = f"select?zone={int(req['zone'])}" + (f"&pos={int(req['pos'])}" if "pos" in req else "")
-                else:
-                    return self._json({"error": "step_channel, step_zone or zone"}, 400)
-                if not self.srv.hub.command(cmd):
-                    return self._json({"error": self.srv.hub.error or "radio not connected"}, 503)
-                return self._json({"ok": True})
+                if cmd is not None:
+                    if not self.srv.hub.command(cmd):
+                        return self._json({"error": self.srv.hub.error or "radio not connected"}, 503)
+                    return self._json({"ok": True})
+                return self._radio_settings_post(req)
             if path == "/gateway/api/tnc":
                 if "enabled" in req:
                     gw.tnc.set_enabled(bool(req["enabled"]))
@@ -476,6 +496,58 @@ class _Handler(BaseHTTPRequestHandler):
         except (ValueError, ConnectionError, OSError) as e:
             return self._json({"error": str(e)}, 409)
         return self._json({"error": "not found"}, 404)
+
+    def _radio_settings_post(self, req: dict):
+        """DMR mode / color code / timeslot / talkgroup, VFO, power and volume over the radio's debug link."""
+        gw = self.srv.gw
+        dl = gw.dl if gw.link.state == "up" else None
+        if dl is None:
+            return self._json({"error": "radio not connected"}, 503)
+        done = []
+        try:
+            if req.get("hotspot_exit"):
+                gw.leave_hotspot()
+                done.append("left MMDVM hotspot mode")
+            if req.get("vfo_copy"):
+                dl.radio_raw(debuglink.RADIO_OP_VFO_COPY)
+                done.append("channel copied to the VFO")
+            if "vfo" in req:
+                dl.radio_raw(debuglink.RADIO_OP_VFO, bytes([1 if req["vfo"] else 0]))
+                done.append("VFO " + ("on" if req["vfo"] else "off"))
+            keys = ("mode", "color_code", "timeslot", "talkgroup")
+            if any(req.get(k) not in (None, "") for k in keys):
+                tg = req.get("talkgroup")
+                debuglink.set_dmr(dl, mode=req.get("mode") or None,
+                                  color_code=None if req.get("color_code") in (None, "") else int(req["color_code"]),
+                                  timeslot=None if req.get("timeslot") in (None, "") else int(req["timeslot"]),
+                                  talkgroup=None if tg in (None, "") else int(tg), private=bool(req.get("private")))
+                done.append("DMR settings")
+            if req.get("target_clear"):
+                dl.radio_raw(debuglink.RADIO_OP_DMR_TARGET_CLEAR)
+                done.append("back to the channel's talk target")
+            if req.get("call_back"):
+                dl.radio_raw(debuglink.RADIO_OP_DMR_CALL_BACK)
+                done.append("talk target: the last caller")
+            if "power_step" in req:
+                dl.radio_raw(debuglink.RADIO_OP_POWER, int(req["power_step"]).to_bytes(1, "little", signed=True))
+                done.append("power")
+            if "volume" in req:
+                v = req["volume"]
+                step = 0xFF if v in ("knob", None) else max(0, min(16, int(v)))
+                dl.radio_raw(debuglink.RADIO_OP_VOLUME, bytes([step]))
+                done.append("volume")
+        except debuglink.DebugLinkError as e:
+            why = str(e)
+            hint = {"refused": " (the radio is in MMDVM hotspot mode: leave it first)" if gw.hotspot.get("active") else
+                               " (the radio refused it now: transmitting, or not possible on this channel; the VFO "
+                               "takes mode changes only if it has both FM and DMR)",
+                    "unavailable": " (not in this radio's firmware)"}.get(why, "")
+            return self._json({"error": f"radio: {why}{hint}", "done": done}, 409)
+        if not done:
+            return self._json({"error": "nothing to change"}, 400)
+        time.sleep(0.15)
+        logging.getLogger("gateway").info("radio set from the web: %s", ", ".join(done))
+        return self._json({"ok": True, "done": done, "radio": self.srv.radio_settings(fresh=True)})
 
     def _login(self, body: bytes):
         ip = self.client_address[0]

@@ -96,6 +96,23 @@ file limit it to the radio's serial ports and `/dev/ppp`.
 - **Private calls and messages:** private calls to the gateway go on the radio only with
   `ALLOW_PRIVATE_CALLS=true`. Text messages to the gateway are logged.
 
+## MMDVM hotspot mode
+
+When a hotspot program (MMDVMHost, Pi-Star, WPSD) drives the radio over its serial port, the radio
+is in MMDVM hotspot mode. That program owns the modem, so the radio:
+- refuses gateway audio (USRP keyup) and sends no receive audio;
+- refuses zone, channel, frequency and DMR changes; the hotspot program sets the frequency and
+  color code.
+
+The gateway checks for this every 10 seconds:
+- the log says so, and mesh talkers aren't sent to the radio meanwhile;
+- the dashboard shows a banner with the hotspot's frequency, color code and current call, and a
+  **Leave hotspot mode** button;
+- `HOTSPOT_AUTO_EXIT=true` makes the radio leave hotspot mode whenever the gateway finds it in it.
+
+A radio used as the gateway's radio and as a hotspot at the same time doesn't work. Use one radio
+for each.
+
 ## Local phones and NetBird
 
 With host networking:
@@ -118,6 +135,16 @@ Open `http://<gateway host>:8080/` from any device on the LAN (or over NetBird).
     radio → mesh (for example, to stop bridging without stopping the container).
   - **Radio:** zone, channel, frequency, mode, state and battery, with zone and channel step
     buttons.
+  - **DMR & channel** (over the radio's debug link):
+    - set the mode (FM / DMR), color code (0–15), timeslot (1 / 2) and talk target (a talkgroup,
+      or a radio ID as a private call);
+    - go back to the channel's own talkgroup, or call back the last caller;
+    - copy the channel to the VFO, and switch the VFO on or off;
+    - step the power, set the volume or hand it back to the knob.
+
+    On a channel, changes last until the channel changes (the radio marks them temporary); in the
+    VFO they are the VFO's own settings and are kept. The card shows what is in force next to the
+    channel's own settings, and the radio's own refusals (while transmitting, for instance).
   - **Rig control:** the frequency, mode, squelch and S-meter, from the radio's rigctld. You can
     tune the VFO to a frequency and set FM narrow or wide.
   - **TNC / APRS:** packets the radio hears and sends. You can send a packet in TNC2 form
@@ -176,7 +203,10 @@ phone on the server and a phone that reaches only the gateway. They check:
 - the status report;
 - the web controller: login, the proxied panel, the shared front-panel connection (held keys
   released), rig control, zone and channel steps, cross-site refusal, the TNC both ways
-  (including a LAN KISS client) and the bridge switches.
+  (including a LAN KISS client), the DMR settings (the exact requests sent to the radio, ranges
+  checked, refusals explained) and the bridge switches;
+- MMDVM hotspot mode: detected, mesh audio held back, changes refused with the reason, and left on
+  request.
 
 Every push builds the image. Pushes to `main` also publish it to
 `ghcr.io/johnmeissner/ptt-radio-gateway` and create a release listing the changes. Running the
