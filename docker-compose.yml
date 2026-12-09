@@ -1,0 +1,23 @@
+# Mesh PTT radio gateway.
+#   cp .env.example .env    # set GATEWAY_NAME, MESH_KEY, TALKGROUP_*, SERVERS
+#   docker compose up -d
+#   docker compose logs -f
+services:
+  gateway:
+    image: ghcr.io/johnmeissner/ptt-radio-gateway:latest
+    # Always run the newest release (docker compose up -d fetches it).
+    pull_policy: always
+    restart: unless-stopped
+    env_file: .env
+    # Host networking: phones on the local network find the gateway (LAN discovery) and link to
+    # it on UDP 7480, as they would with another phone. NetBird on the host works the same way.
+    network_mode: host
+    devices:
+      - /dev/snd:/dev/snd           # the APRS-K1 PRO is a USB sound card
+    group_add:
+      - "${AUDIO_GID:-29}"          # host's audio group (29 on Debian, Ubuntu, Raspberry Pi OS)
+    volumes:
+      - gateway-data:/data          # the gateway's identity, so phones keep knowing it
+
+volumes:
+  gateway-data:

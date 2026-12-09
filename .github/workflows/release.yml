@@ -1,0 +1,162 @@
+name: Test, build & release
+
+# Every push runs the end-to-end tests (gateway + a real coordination server + simulated phones,
+# no radio hardware) and builds the Docker image for amd64, arm64 and armv7 (Raspberry Pi).
+# Pushes to main publish ghcr.io/<owner>/ptt-radio-gateway (:latest and :<version>) and a GitHub
+# Release (tag v<VERSION>.<run>) whose notes list the commits since the previous release.
+# "Run workflow" rebuilds with the newest mesh core from ptt-custom.
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  MESH_REPO: https://github.com/johnmeissner/ptt-custom
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      mesh_ref: ${{ steps.mesh.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Version
+        id: version
+        run: |
+          v="$(tr -d '[:space:]' < VERSION).${{ github.run_number }}"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Version **$v**" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Mesh core (newest ptt-custom main)
+        id: mesh
+        run: |
+          ref=$(git ls-remote "$MESH_REPO" refs/heads/main | cut -f1)
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          scripts/fetch-mesh-core.sh "main"
+          echo "Mesh core: ptt-custom@${ref:0:12}" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q libopus0
+          pip install numpy cryptography opuslib==3.0.1
+
+      - name: Coordination server (latest release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R johnmeissner/ptt-coord-server -p '*-linux-amd64' -D srv
+          chmod +x srv/*
+          echo "PTT_COORD_SERVER=$(ls "$PWD"/srv/*)" >> "$GITHUB_ENV"
+
+      - name: Syntax check
+        run: python -m compileall -q gateway tests
+
+      - name: End-to-end tests
+        run: python tests/test_gateway.py
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image name
+        id: img
+        run: echo "name=ghcr.io/$(echo '${{ github.repository_owner }}' | tr 'A-Z' 'a-z')/ptt-radio-gateway" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          build-args: |
+            VERSION=${{ needs.test.outputs.version }}
+            MESH_REF=${{ needs.test.outputs.mesh_ref }}
+          push: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+          tags: |
+            ${{ steps.img.outputs.name }}:latest
+            ${{ steps.img.outputs.name }}:${{ needs.test.outputs.version }}
+      - name: Smoke test the image (amd64)
+        run: |
+          docker buildx build --load --platform linux/amd64 -t gw-smoke \
+            --build-arg VERSION=${{ needs.test.outputs.version }} \
+            --build-arg MESH_REF=${{ needs.test.outputs.mesh_ref }} .
+          # no MESH_KEY: must exit with a clear configuration error, after importing everything
+          out=$(docker run --rm gw-smoke 2>&1 || true)
+          echo "$out"
+          echo "$out" | grep -q "MESH_KEY is not set"
+          docker run --rm --entrypoint python3 gw-smoke -c "import opuslib, sounddevice, numpy, mesh, gateway.gateway; print('imports ok')"
+
+  release:
+    needs: [test, docker]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Write release notes
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+          MESH_REF: ${{ needs.test.outputs.mesh_ref }}
+        run: |
+          git fetch --tags --force
+          prev=$(git tag --list 'v*' --sort=-v:refname | head -1)
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr 'A-Z' 'a-z')
+          {
+            echo "## PTT radio gateway $VERSION"
+            echo
+            if [ -n "$prev" ]; then echo "### Changes since $prev"; range="$prev..HEAD"
+            else echo "### Changes"; range="HEAD"; fi
+            echo
+            git log --no-merges --format='- %s (%h)' $range
+            echo
+            echo "Mesh core: [ptt-custom@${MESH_REF:0:12}](https://github.com/johnmeissner/ptt-custom/commit/$MESH_REF)"
+            echo
+            echo "### Docker (amd64, arm64, armv7)"
+            echo
+            echo '```'
+            echo "docker pull ghcr.io/$owner/ptt-radio-gateway:$VERSION"
+            echo '```'
+            echo
+            echo "Or use \`docker-compose.yml\` and \`.env.example\` from this repository."
+          } > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.test.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          gh release view "$tag" >/dev/null 2>&1 && { echo "exists"; exit 0; }
+          cp docker-compose.yml .env.example /tmp/ && mv /tmp/.env.example /tmp/env.example
+          for attempt in 1 2 3 4 5; do
+            gh release create "$tag" /tmp/docker-compose.yml /tmp/env.example --target "$GITHUB_SHA" \
+              --title "PTT radio gateway $VERSION" --notes-file notes.md --latest && exit 0
+            gh release view "$tag" >/dev/null 2>&1 && exit 0
+            sleep $((attempt * 15))
+          done
+          exit 1
