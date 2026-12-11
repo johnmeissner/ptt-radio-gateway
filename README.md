@@ -126,7 +126,7 @@ Messages from the mesh are never mixed or thrown away because the channel is bus
 | It didn't go out: queue full, waited too long, the radio kept refusing, cleared, hotspot mode, mesh → radio switched off | "Not transmitted on the radio: …" as a notice (chime and notification) |
 | Cut off by `TX_TIMEOUT_S` | "Cut off on the radio after 170 s…" as a notice |
 
-`TX_NOTIFY=failed` sends only the last two; `TX_NOTIFY=off` none. Apps from v1.0.13 show the quiet
+`TX_NOTIFY=failed` sends only the last two; `TX_NOTIFY=off` none. Apps from v1.0.14 show the quiet
 ones as a short status line; older apps show every one as a private message from the gateway.
 
 The dashboard's Gateway card lists the queue (on air, waiting, why) with counters, and has
