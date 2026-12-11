@@ -259,5 +259,9 @@ async function tncPoll(){
     while(box.childNodes.length>300)box.removeChild(box.firstChild);if(stick)box.scrollTop=box.scrollHeight;
   }catch(e){}
 }
-poll();radioStatus();tncPoll();dmrPoll();setInterval(poll,1000);setInterval(radioStatus,2000);setInterval(tncPoll,1500);setInterval(dmrPoll,2000);loadCp();setInterval(loadCp,3000);
+// poll only while the page is visible: every request reaches the radio (it has 4 TCP connections in all)
+const every=(fn,ms)=>setInterval(()=>{if(!document.hidden)fn()},ms);
+poll();radioStatus();tncPoll();dmrPoll();loadCp();
+every(poll,1000);every(radioStatus,2000);every(tncPoll,1500);every(dmrPoll,3000);every(loadCp,4000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){poll();radioStatus();dmrPoll();loadCp()}});
 </script></body></html>

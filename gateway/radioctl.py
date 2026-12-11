@@ -30,6 +30,14 @@ class Rig:
             self._close()
 
     def _close(self):
+        # the file wrapper too: a socket with an open makefile() isn't really closed
+        f = getattr(self, "f", None)
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
+            self.f = None
         if self.sock:
             try:
                 self.sock.close()
@@ -61,6 +69,13 @@ class Rig:
 
     def get(self) -> dict:
         with self.lock:
+            try:
+                return self._get()
+            finally:
+                self._close()          # don't hold one of the radio's 4 TCP connections between polls
+
+    def _get(self) -> dict:
+        if True:
             st = {}
             try:
                 st["freq_hz"] = int(float(self._cmd("f")[0]))
@@ -76,11 +91,17 @@ class Rig:
 
     def set_freq(self, hz: int) -> str:
         with self.lock:
-            return self._cmd(f"F {int(hz)}")[0]
+            try:
+                return self._cmd(f"F {int(hz)}")[0]
+            finally:
+                self._close()
 
     def set_mode(self, mode: str, passband: int = 0) -> str:
         with self.lock:
-            return self._cmd(f"M {mode} {int(passband)}")[0]
+            try:
+                return self._cmd(f"M {mode} {int(passband)}")[0]
+            finally:
+                self._close()
 
 
 class Tnc:

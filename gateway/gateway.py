@@ -361,6 +361,7 @@ class Gateway(Listener):
         self.dl: debuglink.Client | None = None
         self.radio_info: dict = {}
         self.hotspot: dict = {"active": False}
+        self.restart: dict = {}
         self.decoders: dict = {}
         self.node: MeshNode | None = None
         self.last_mesh_talker = None
@@ -449,12 +450,18 @@ class Gateway(Listener):
             self.rig.set_radio(ip)
             self.tnc.set_radio(ip)
             self._check_radio(first=True)
+            self._report_restart()
             fails = 0
             last_check = time.monotonic()
             while not self.stop_ev.wait(2):
                 if not self.link.alive():
-                    log.warning("radio link lost (radio unplugged or restarted?): reconnecting")
+                    busy = " while transmitting" if self.player.active else " while receiving" if self.rx.open else ""
+                    log.warning("radio link lost%s (the radio left USB: unplugged, restarted or frozen): reconnecting",
+                                busy)
+                    self.link.lost_at = time.time()
                     break
+                if self.player.active or self.rx.open:
+                    continue          # no extra requests to a busy radio
                 if time.monotonic() - last_check > 10:
                     last_check = time.monotonic()
                     fails = 0 if self._check_radio() else fails + 1
@@ -487,6 +494,26 @@ class Gateway(Listener):
                 log.info("radio audio link ready (USRP): radio's peer %s, receive audio %s", kv.get("usrp.peer"),
                          "on" if kv.get("usrp.rx_on") == "1" else "off")
         return True
+
+    def _report_restart(self):
+        """Logs why the radio last started when it wasn't a plain power-on, with its crash record."""
+        try:
+            rep = debuglink.restart_report(self.dl)
+        except Exception:
+            return
+        self.restart = rep
+        cause, crash = rep.get("cause", ""), rep.get("crash")
+        if crash:
+            log.warning("the radio restarted after a crash: %s in task %r (pc %s, cause %s, build %s); last run lasted "
+                        "%s s. Worth reporting to RadioFoundry with this line", crash["kind"], crash["task"],
+                        crash["pc"], crash["cause"], crash["build"], rep.get("last_uptime_s"))
+        elif cause in ("brownout",):
+            log.warning("the radio restarted from a brownout (its supply voltage dropped, typically while "
+                        "transmitting): check its battery / power supply and cable")
+        elif cause in ("watchdog",):
+            log.warning("the radio was restarted by its watchdog (it stopped running) after %s s", rep.get("last_uptime_s"))
+        elif cause:
+            log.info("radio start: %s", cause)
 
     def check_hotspot(self):
         """MMDVM hotspot mode takes the radio's modem: no gateway audio, no channel changes."""
@@ -607,6 +634,7 @@ class Gateway(Listener):
                 "frames_to_radio": p.tx_frames if p else 0,
                 "usrp": {k: v for k, v in self.radio_info.items() if k.startswith("usrp.")},
                 "hotspot": self.hotspot,
+                "last_restart": self.restart,
             },
             "last_mesh_talker": self.last_mesh_talker,
             "peers": [{"name": q.display_name, "online": q.online, "route": q.route,

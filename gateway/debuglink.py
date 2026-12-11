@@ -26,6 +26,8 @@ VIEW_DMR = 2
 VIEW_DMR_CALL = 3
 VIEW_HOTSPOT = 5
 VIEW_USRP = 18
+VIEW_CRASH = 21
+VIEW_RESET = 23
 
 # RADIO operations (docs/spec/debuglink.md 3.8): queued to the radio core as the UI sends them
 RADIO_OP_ZONE_POS = 2        # pos u16
@@ -260,3 +262,26 @@ def hotspot_state(c: Client) -> dict:
         "from_net": kv.get("hs.from_net") == "1",
         "left": kv.get("hostlink.left") or "",
     }
+
+
+def restart_report(c: Client) -> dict:
+    """Why the radio last started, and the crash record it kept (crash-log.md): reset.cause is power / software /
+    watchdog / brownout / pin / warm / unknown; crash.kind 1 fault, 2 stack overflow, 3 out of heap, 4 assert,
+    5 hang, 6 stall."""
+    out = {}
+    try:
+        r = c.view(VIEW_RESET)
+        out["cause"] = r.get("reset.cause", "")
+        out["last_uptime_s"] = round(int(r.get("reset.uptime_ms", "0") or 0) / 1000)
+    except (DebugLinkError, ValueError):
+        pass
+    try:
+        k = c.view(VIEW_CRASH)
+        if k.get("crash.valid") == "1":
+            kinds = {"1": "fault", "2": "stack overflow", "3": "out of heap", "4": "assert", "5": "hang", "6": "stall"}
+            out["crash"] = {"kind": kinds.get(k.get("crash.kind", ""), k.get("crash.kind", "")),
+                            "task": k.get("crash.task", ""), "pc": k.get("crash.pc", ""), "cause": k.get("crash.cause", ""),
+                            "count": k.get("crash.count", ""), "build": k.get("crash.build", "")}
+    except (DebugLinkError, ValueError):
+        pass
+    return out

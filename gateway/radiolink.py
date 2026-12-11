@@ -67,6 +67,21 @@ def radio_adapters() -> list:
     return out
 
 
+def radio_usb_devices() -> list:
+    """RadioFoundry radios on the USB bus (vendor 1fc9), whatever interfaces they show: [(path, product id)]."""
+    out = []
+    for d in glob.glob("/sys/bus/usb/devices/*"):
+        try:
+            with open(os.path.join(d, "idVendor")) as f:
+                if f.read().strip().lower() != "1fc9":
+                    continue
+            with open(os.path.join(d, "idProduct")) as f:
+                out.append((os.path.basename(d), f.read().strip().lower()))
+        except OSError:
+            continue
+    return out
+
+
 def radio_serial_ports() -> list:
     """The radio's USB serial port(s) in serial mode."""
     found = []
@@ -89,6 +104,8 @@ class RadioLink:
         self.ppp: subprocess.Popen | None = None
         self.state = "connecting"
         self.detail = ""
+        self.lost_at = 0.0          # when the radio was lost (for the "still gone" diagnostics)
+        self.gone_noted = False
         self._last_note = ("", 0.0)
 
     def _note(self, msg: str, level=logging.INFO):
@@ -115,6 +132,9 @@ class RadioLink:
             if ip:
                 self.radio_ip = ip
                 self.state = "up"
+                if self.lost_at:
+                    log.info("the radio is back after %.0f s", time.time() - self.lost_at)
+                self.lost_at = 0.0
                 self._note(f"radio link up: radio at {ip}" + (f" on {self.iface}" if self.iface else ""))
                 return ip
             stop.wait(3)
@@ -170,9 +190,27 @@ class RadioLink:
             self._note(f"the radio is a serial port ({ports[0]}): switch it to USB network on the radio (Tools > "
                        "USB network), or set RADIO_SWITCH_TO_NETWORK=true")
         else:
-            self._note("no radio found: plug in a RadioFoundry radio by USB (USB network mode, or a serial port "
-                       "the gateway can switch); see RADIO_LINK in .env", logging.WARNING)
+            self._no_radio()
         return None
+
+    def _no_radio(self):
+        usb = radio_usb_devices()
+        gone_for = time.time() - self.lost_at if self.lost_at else 0
+        if usb:
+            msg = (f"the radio is on USB ({', '.join(f'{p} 1fc9:{pid}' for p, pid in usb)}) but shows no network "
+                   "adapter or serial port: it may still be starting, or be stuck; if this lasts, power-cycle the radio")
+        elif self.lost_at and gone_for <= 20:
+            msg = "the radio is gone from USB: waiting for it to come back (a restarting radio takes a few seconds)"
+        elif self.lost_at:
+            msg = ("the radio hasn't come back on USB. It froze (power-cycle it), or the computer "
+                   "turned its USB port off after interference (on the host: dmesg | grep -i usb, look for 'disabled by "
+                   "hub (EMI?)'). RF from the antenna into the USB cable while transmitting is the usual cause: put "
+                   "ferrite chokes on the USB cable, move the antenna away from the computer and cable, or lower the "
+                   "power; also check the radio's power supply")
+        else:
+            msg = ("no radio found: plug in a RadioFoundry radio by USB (USB network mode, or a serial port the gateway "
+                   "can switch); see RADIO_LINK in .env")
+        self._note(msg, logging.WARNING)
 
     def _switch_to_network(self, port: str):
         self._note(f"radio found as a serial port on {port}: switching it to USB network mode")

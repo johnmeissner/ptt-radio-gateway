@@ -95,6 +95,9 @@ class SimRadio:
         self.call = {"call.src": "0"}
         self.receiving = False
         self.radio_ops = []              # (op, payload) RADIO requests
+        self.views = 0                   # GET_VIEW requests
+        self.restart = {"reset.cause": "power"}
+        self.crash = {"crash.built": "1", "crash.valid": "0"}
         self.dmr = {"mode": "fm", "cc": 1, "ts": 1, "target": 9, "private": 0, "vfo": 0, "power": "High",
                     "refuse": False}
         self.hotspot = False
@@ -134,7 +137,13 @@ class SimRadio:
         while True:
             b, src = self.dl.recvfrom(2048)
             for cmd, seq, payload in debuglink.decode(bytearray(b)):
-                if cmd == debuglink.CMD_GET_VIEW and payload[:1] == bytes([debuglink.VIEW_DMR_CALL]):
+                if cmd == debuglink.CMD_GET_VIEW:
+                    self.views += 1
+                if cmd == debuglink.CMD_GET_VIEW and payload[:1] == bytes([debuglink.VIEW_RESET]):
+                    kv = self.restart
+                elif cmd == debuglink.CMD_GET_VIEW and payload[:1] == bytes([debuglink.VIEW_CRASH]):
+                    kv = self.crash
+                elif cmd == debuglink.CMD_GET_VIEW and payload[:1] == bytes([debuglink.VIEW_DMR_CALL]):
                     kv = self.call
                 elif cmd == debuglink.CMD_GET_VIEW and payload[:1] == bytes([debuglink.VIEW_USRP]):
                     kv = {"usrp.built": "1", "usrp.peer": "127.0.0.1", "usrp.rx_on": "1"}
@@ -226,6 +235,8 @@ class SimRadioServices:
         self.ws_busy = False
         self.ws_cmds = []
         self.rig_cmds = []
+        self.rig_open = 0                # rigctld connections open now
+        self.http_gets = 0
         self.freq = 146520000
         self.kiss_frames = []      # AX.25 frames the TNC got from the host
         self.kiss_socks = []
@@ -239,6 +250,7 @@ class SimRadioServices:
 
             def do_GET(self):
                 sim.hosts.append(self.headers.get("Host"))
+                sim.http_gets += 1
                 if self.path == "/ws":
                     return self.ws()
                 if self.path == "/":
@@ -360,6 +372,13 @@ class SimRadioServices:
             threading.Thread(target=self._rig_client, args=(c,), daemon=True).start()
 
     def _rig_client(self, c):
+        self.rig_open += 1
+        try:
+            self._rig_lines(c)
+        finally:
+            self.rig_open -= 1
+
+    def _rig_lines(self, c):
         f = c.makefile("rw", newline="\n")
         for line in f:
             line = line.strip()
@@ -879,6 +898,64 @@ def main():
             w.get_json("/gateway/api/codeplug?reload=1")
             wait_for(lambda: svc.tftp_reads == n + 1, 10, "codeplug read again on reload")
 
+        def quiet_while_busy():
+            # while the radio transmits for the gateway, dashboards and health checks don't add requests
+            w = Web(web_port)
+            w.login("s3cret")
+            w.get_json("/gateway/api/status")
+            time.sleep(0.5)
+            assert svc.rig_open == 0, f"{svc.rig_open} rigctld connection(s) held open between polls"
+            th = threading.Thread(target=remote.talk, args=(3.0, 600))
+            th.start()
+            wait_for(lambda: gw.player.active, 4, "radio keyed")
+            time.sleep(0.3)
+            v0, r0, h0 = radio.views, len(svc.rig_cmds), svc.http_gets
+            end = time.time() + 2.0
+            while time.time() < end:
+                w.get_json("/gateway/api/status")
+                w.get_json("/gateway/api/radio")
+                w.get_json("/status")
+                w.get_json("/gateway/api/codeplug")
+                time.sleep(0.2)
+            busy = gw.player.active
+            th.join()
+            assert busy, "transmission ended before the check"
+            assert (radio.views - v0, len(svc.rig_cmds) - r0, svc.http_gets - h0) == (0, 0, 0), \
+                f"requests to a transmitting radio: {radio.views - v0} views, {len(svc.rig_cmds) - r0} rig, " \
+                f"{svc.http_gets - h0} HTTP"
+
+        def restart_report():
+            radio.restart = {"reset.cause": "watchdog", "reset.uptime_ms": "754000"}
+            radio.crash = {"crash.built": "1", "crash.valid": "1", "crash.kind": "5", "crash.task": "hostlink",
+                           "crash.pc": "0x0801f2a4", "crash.cause": "3800", "crash.build": "abc1234"}
+            gw._report_restart()
+            r = gw.status()["radio"]["last_restart"]
+            assert r["cause"] == "watchdog" and r["last_uptime_s"] == 754, r
+            assert r["crash"]["kind"] == "hang" and r["crash"]["task"] == "hostlink", r
+            radio.restart, radio.crash = {"reset.cause": "power"}, {"crash.built": "1", "crash.valid": "0"}
+
+        def gone_diagnostics():
+            from gateway import radiolink
+            msgs = []
+            lk = radiolink.RadioLink(Config.from_env())
+            lk._note = lambda m, level=0: msgs.append(m)
+            orig = radiolink.radio_usb_devices
+            try:
+                radiolink.radio_usb_devices = lambda: []
+                lk._no_radio()
+                assert msgs[-1].startswith("no radio found"), msgs
+                lk.lost_at = time.time() - 5
+                lk._no_radio()
+                assert "waiting for it to come back" in msgs[-1], msgs
+                lk.lost_at = time.time() - 60
+                lk._no_radio()
+                assert "hasn't come back" in msgs[-1] and "ferrite" in msgs[-1] and "disabled by hub" in msgs[-1], msgs
+                radiolink.radio_usb_devices = lambda: [("1-1.2", "0096")]
+                lk._no_radio()
+                assert "is on USB" in msgs[-1] and "1fc9:0096" in msgs[-1], msgs
+            finally:
+                radiolink.radio_usb_devices = orig
+
         def status():
             s = gw.status()
             assert s["name"] == "Radio Gateway" and s["talkgroup"] == TG_NAME, s
@@ -907,6 +984,9 @@ def main():
         check("web_codeplug_channels", web_codeplug_channels)
         check("mmdvm_hotspot", mmdvm_hotspot)
         check("web_bridge_switch", web_bridge_switch)
+        check("quiet_while_busy", quiet_while_busy)
+        check("restart_report", restart_report)
+        check("gone_diagnostics", gone_diagnostics)
     finally:
         for n in (remote.node, local.node):
             n.stop()

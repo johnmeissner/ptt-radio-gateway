@@ -336,9 +336,13 @@ class WebServer:
                 return exp is not None and exp > time.time()
         return False
 
+    def radio_busy(self) -> bool:
+        """The radio is transmitting or receiving for the gateway: polls wait (cached values are served)."""
+        return self.gw.player.active or self.gw.rx.open
+
     def radio_settings(self, fresh: bool = False) -> dict:
         at, st = self._radio_cache
-        if fresh or time.time() - at > 1.0:
+        if fresh or (time.time() - at > 3.0 and not (self.radio_busy() and st)):
             dl = self.gw.dl if self.gw.link.state == "up" else None
             if dl is None:
                 st = {"ok": False, "error": "radio not connected"}
@@ -354,6 +358,15 @@ class WebServer:
 
     # ---------------------------------------------------------------- codeplug
     def _radio_status(self) -> dict:
+        """The radio's /status, fetched at most every 2 s (and not while it's busy) and shared by every caller."""
+        at, st = getattr(self, "_status_cache", (0.0, {}))
+        if time.time() - at < 2.0 or (self.radio_busy() and st):
+            return st
+        st = self._fetch_status()
+        self._status_cache = (time.time(), st)
+        return st
+
+    def _fetch_status(self) -> dict:
         ip = self.gw.link.radio_ip if self.gw.link.state == "up" else None
         if not ip:
             return {}
@@ -423,7 +436,7 @@ class WebServer:
 
     def rig_status(self) -> dict:
         at, st = self._rig_cache
-        if time.time() - at > 1.0:
+        if time.time() - at > 3.0 and not (self.radio_busy() and st):
             st = self.gw.rig.get() if self.gw.link.state == "up" else {"ok": False, "error": "radio not connected"}
             self._rig_cache = (time.time(), st)
         return st
@@ -707,6 +720,10 @@ class _Handler(BaseHTTPRequestHandler):
                               b"sans-serif;background:#111;color:#ddd;padding:2em'>The radio isn't connected to the "
                               b"gateway yet. <a style='color:#6cf' href='/'>Gateway</a></body>",
                               "text/html; charset=utf-8")
+        if path == "/status" and self.command == "GET":
+            st = self.srv._radio_status()      # one shared, cached fetch for every open page
+            if st:
+                return self._send(200, json.dumps(st).encode(), "application/json")
         target = "/" if path == "/panel" else self.path
         try:
             c = http.client.HTTPConnection(ip, self.srv.cfg.radio_http_port, timeout=15)

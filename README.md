@@ -182,6 +182,36 @@ radio's APRS menu.
 - **Status:** the dashboard, or `/gateway/api/status` (JSON, logged in). `/healthz` returns `ok`
   without a login.
 
+## Troubleshooting: the radio drops off USB
+
+`radio link lost … (the radio left USB …)` means the radio's USB device disappeared from the computer. The gateway
+keeps looking for it and reconnects by itself when it comes back. After about 20 s it logs one of two things:
+- the radio is on USB but shows no network adapter or serial port;
+- the radio has not come back at all.
+
+When the radio comes back, the gateway logs why it last started, from the radio's own records:
+- `brownout`: the supply voltage dropped, typically while transmitting. Check the battery, power supply and cable.
+- `watchdog`: the radio stopped running and its watchdog restarted it.
+- a crash record: the kind, task and address. Worth sending to RadioFoundry.
+
+If only switching the radio off and on brings it back, the radio's USB side is stuck while the rest of it runs, so
+its watchdog doesn't act. When this happens during transmissions, it's nearly always RF getting into the USB cable or
+the radio's supply:
+- **Ferrite chokes** (clip-on, several turns) on the USB cable at both ends.
+- **The antenna away** from the computer and the cable: a separate antenna on coax rather than the radio's own, if
+  possible.
+- **Lower power** to test: if the drop-outs stop at low power, it's RF.
+- **A short, shielded USB cable**, or a powered USB hub between the computer and the radio.
+- **A steady supply**: a battery eliminator or a charged battery, not a nearly flat one.
+
+Before switching the radio off next time, check whether its screen and keys still work, and on the host run
+`dmesg -T | grep -iE "usb|cdc_ncm" | tail -40`. "disabled by hub (EMI?)" or a burst of resets at that moment points
+to RF. The gateway keeps its own load on the radio low:
+- no polling while the radio transmits or receives for it;
+- dashboards poll only while they're visible;
+- the radio's status is fetched once for everyone;
+- rig control doesn't hold a connection open. The radio has 4 TCP connections in all.
+
 ## Several gateways on one machine
 
 Each needs its own radio, directory (`.env`, data volume) and `UDP_PORT`. Set `RADIO_IP` or
