@@ -9,6 +9,7 @@ phone on the same Wi-Fi would).
 """
 from __future__ import annotations
 
+import json
 import os
 import queue
 import socket
@@ -101,6 +102,8 @@ class SimRadio:
         self.dmr = {"mode": "fm", "cc": 1, "ts": 1, "target": 9, "private": 0, "vfo": 0, "power": "High",
                     "refuse": False}
         self.hotspot = False
+        self.deny = None                 # e.g. "busy": the radio refuses to key up (state tx_denied)
+        self.denied_at = 0.0
         self.lock = threading.Lock()
         threading.Thread(target=self._usrp_loop, daemon=True).start()
         threading.Thread(target=self._dl_loop, daemon=True).start()
@@ -124,7 +127,9 @@ class SimRadio:
             if f is None:
                 continue
             self.peer = src
-            if f.type == usrp.TYPE_VOICE and f.keyup and not self.receiving:
+            if f.type == usrp.TYPE_VOICE and f.keyup and self.deny:
+                self.denied_at = time.monotonic()
+            elif f.type == usrp.TYPE_VOICE and f.keyup and not self.receiving:
                 with self.lock:
                     if not self.transmitting:
                         self.keyups += 1
@@ -149,7 +154,11 @@ class SimRadio:
                     kv = {"usrp.built": "1", "usrp.peer": "127.0.0.1", "usrp.rx_on": "1"}
                 elif cmd == debuglink.CMD_GET_VIEW and payload[:1] == bytes([debuglink.VIEW_CORE]):
                     d = self.dmr
-                    kv = {"mode": d["mode"], "vfo": str(d["vfo"]), "zone_name": "Home", "channel_name": "Simplex",
+                    now = time.monotonic()
+                    state = "tx_denied" if now - self.denied_at < 0.3 else "tx" if self.transmitting else \
+                        "rx" if self.receiving else "idle"
+                    kv = {"state": state, "tx_deny": self.deny if state == "tx_denied" else "none",
+                          "mode": d["mode"], "vfo": str(d["vfo"]), "zone_name": "Home", "channel_name": "Simplex",
                           "channel_number": "3", "rx_hz": "146520000", "tx_hz": "146520000",
                           "power_name": d["power"], "temporary": "1" if self.radio_ops else "0", "squelch": "3"}
                 elif cmd == debuglink.CMD_GET_VIEW and payload[:1] == bytes([debuglink.VIEW_DMR]):
@@ -467,6 +476,7 @@ class Phone(Listener):
     def __init__(self, name, servers=(), statics=()):
         self.name = name
         self.events: queue.Queue = queue.Queue()
+        self.notices: queue.Queue = queue.Queue()
         self.audio: dict = {}
         self.dec: dict = {}
         self.tg = Talkgroup.from_text(TG_NAME, TG_KEY)
@@ -489,6 +499,10 @@ class Phone(Listener):
     def on_rx_end(self, s):
         self.events.put(f"END {s.sender_name}")
 
+    def on_message(self, m):
+        o = json.loads(m.payload)
+        self.notices.put(o)
+
     def log(self, msg):
         if os.environ.get("GW_TEST_VERBOSE"):
             print(f"  [{self.name}] {msg}")
@@ -510,6 +524,22 @@ class Phone(Listener):
     def clear(self):
         while not self.events.empty():
             self.events.get()
+        while not self.notices.empty():
+            self.notices.get()
+
+    def notice(self, status, timeout=8.0) -> dict:
+        end = time.time() + timeout
+        seen = []
+        while time.time() < end:
+            try:
+                o = self.notices.get(timeout=max(0.01, end - time.time()))
+            except queue.Empty:
+                break
+            seen.append(o)
+            if o.get("status") == status:
+                assert o.get("kind") == "radio_tx" and o.get("v") == 1 and o.get("id"), o
+                return o
+        raise AssertionError(f"no {status!r} notice (got {seen})")
 
 
 def expect(q, prefix, timeout=8.0):
@@ -668,16 +698,111 @@ def main():
             assert sum(1 for f in radio.tx_since(t0) if level_db(f) > -30) >= 40, "not transmitted on the radio"
 
         def busy_channel():
-            # the radio is receiving: a mesh talker must not key it over the call
+            # the radio is receiving: a mesh talker must not key it over the call; the message waits and goes out
+            # once the channel is clear, and the talker is told both
             time.sleep(0.5)
-            th = threading.Thread(target=radio.receive, args=(2.0, 700))
+            remote.clear()
+            th = threading.Thread(target=radio.receive, args=(2.5, 700))
             th.start()
             time.sleep(0.4)
             k0 = radio.keyups
+            t0 = time.monotonic()
             remote.talk(0.8, 600)
-            th.join()
-            time.sleep(0.5)
+            n = remote.notice("queued")
+            assert "channel is busy" in n["text"] and "#1" in n["text"] and n["level"] == "text", n
             assert radio.keyups == k0, "the gateway keyed the radio while it was receiving"
+            th.join()
+            rx_end = time.monotonic()
+            wait_for(lambda: radio.keyups == k0 + 1, 4, "queued message transmitted after the call")
+            wait_for(lambda: not gw.player.active, 4, "queued message done")
+            out = [f for f in radio.tx_since(rx_end) if level_db(f) > -30]
+            assert len(out) >= 35 and abs(peak_hz(out) - 600) < 20, f"{len(out)} voice frames after the call"
+            assert not radio.tx_since(t0)[:1] or radio.tx_since(t0) == radio.tx_since(rx_end), "keyed during RX"
+            n = remote.notice("sent")
+            assert "went out on the radio" in n["text"], n
+
+        def queue_in_order():
+            # two talkers at once: one after the other, not mixed, in the order they started
+            time.sleep(1.0)
+            t0 = time.monotonic()
+            k0 = radio.keyups
+            a = threading.Thread(target=remote.talk, args=(1.0, 600))
+            a.start()
+            time.sleep(0.15)
+            local.talk(1.0, 900)
+            a.join()
+            wait_for(lambda: radio.keyups == k0 + 2 and not gw.player.active and not gw.player.queue, 8,
+                     "both messages transmitted")
+            frames = radio.tx_since(t0)
+            loud = [f for f in frames if level_db(f) > -30]
+            half = len(loud) // 2
+            assert abs(peak_hz(loud[:half - 5]) - 600) < 20 and abs(peak_hz(loud[half + 5:]) - 900) < 20, \
+                "messages not in order or mixed"
+            n = local.notice("queued")
+            assert "Remote phone" in n["text"], n
+            local.notice("sent")
+
+        def radio_refuses():
+            # the radio refuses to key (busy channel lock-out on a DMR slot the gateway can't hear): the message is
+            # tried again, and goes out once the radio takes it
+            gw.cfg.tx_retry_s = 1.0
+            time.sleep(1.0)
+            remote.clear()
+            radio.deny = "busy"
+            t0 = time.monotonic()
+            k0 = radio.keyups
+            remote.talk(0.8, 600)
+            n = remote.notice("queued", 6)
+            assert "channel is busy" in n["text"] and "queued" in n["text"], n
+            radio.deny = None
+            wait_for(lambda: radio.keyups == k0 + 1 and not gw.player.active, 8, "retried and transmitted")
+            assert sum(1 for f in radio.tx_since(t0) if level_db(f) > -30) >= 35, "message incomplete on retry"
+            remote.notice("sent")
+            assert gw.player.stats["retried"] >= 1
+            # refused every time: the sender hears it wasn't sent
+            gw.cfg.tx_retries = 1
+            remote.clear()
+            radio.deny = "inhibit"
+            try:
+                remote.talk(0.6, 600)
+                n = remote.notice("failed", 10)
+                assert n["level"] == "notice" and "Not transmitted" in n["text"] and "TX inhibit" in n["text"], n
+            finally:
+                radio.deny = None
+                gw.cfg.tx_retries = 3
+
+        def queue_limits():
+            time.sleep(1.0)
+            remote.clear()
+            local.clear()
+            gw.cfg.tx_queue_max, gw.cfg.tx_queue_wait_s = 1, 3.0
+            th = threading.Thread(target=radio.receive, args=(5.0, 700))
+            th.start()
+            time.sleep(0.4)
+            remote.talk(0.5, 600)
+            local.talk(0.5, 600)     # one waiting already: the queue is full
+            n = local.notice("failed")
+            assert "queue is full" in n["text"], n
+            n = remote.notice("failed", 8)      # waited longer than TX_QUEUE_WAIT_S
+            assert "busy" in n["text"] and "over 3 s" in n["text"], n
+            th.join()
+            gw.cfg.tx_queue_max, gw.cfg.tx_queue_wait_s = 10, 120.0
+            # cleared from the dashboard
+            th = threading.Thread(target=radio.receive, args=(2.5, 700))
+            th.start()
+            time.sleep(0.4)
+            remote.clear()
+            remote.talk(0.5, 600)
+            remote.notice("queued")
+            w = Web(web_port)
+            w.login("s3cret")
+            q = w.get_json("/gateway/api/status")["gateway"]["radio"]["tx_queue"]
+            assert len(q) == 1 and q[0]["state"] == "waiting" and q[0]["name"] == "Remote phone", q
+            code, r = w.api("/gateway/api/queue", {"clear": True})
+            assert code == 200 and r["dropped"] == 1 and r["queue"] == [], r
+            n = remote.notice("failed")
+            assert "cleared" in n["text"], n
+            th.join()
 
         def half_duplex():
             # while the gateway transmits, the radio's audio isn't sent back to the mesh
@@ -920,7 +1045,8 @@ def main():
             busy = gw.player.active
             th.join()
             assert busy, "transmission ended before the check"
-            assert (radio.views - v0, len(svc.rig_cmds) - r0, svc.http_gets - h0) == (0, 0, 0), \
+            # one look at the radio's state right after keying (did it go on the air?) and nothing else
+            assert (radio.views - v0 <= 1, len(svc.rig_cmds) - r0, svc.http_gets - h0) == (True, 0, 0), \
                 f"requests to a transmitting radio: {radio.views - v0} views, {len(svc.rig_cmds) - r0} rig, " \
                 f"{svc.http_gets - h0} HTTP"
 
@@ -974,6 +1100,9 @@ def main():
         check("relay_local_to_remote", relay_local_to_remote)
         check("busy_channel", busy_channel)
         check("half_duplex", half_duplex)
+        check("queue_in_order", queue_in_order)
+        check("radio_refuses", radio_refuses)
+        check("queue_limits", queue_limits)
         check("status", status)
         check("web_login", web_login)
         check("web_proxy", web_proxy)

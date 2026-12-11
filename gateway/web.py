@@ -554,6 +554,12 @@ class _Handler(BaseHTTPRequestHandler):
                 logging.getLogger("gateway").info("bridge set from the web: mesh->radio %s, radio->mesh %s",
                                                   "on" if gw.bridge_tx else "off", "on" if gw.bridge_rx else "off")
                 return self._json({"tx": gw.bridge_tx, "rx": gw.bridge_rx})
+            if path == "/gateway/api/queue":
+                n = 0
+                if req.get("clear"):
+                    n = gw.player.clear("the gateway's operator cleared the transmit queue")
+                    logging.getLogger("gateway").info("transmit queue cleared from the web (%d message(s))", n)
+                return self._json({"dropped": n, "queue": gw.player.waiting()})
             if path == "/gateway/api/rig":
                 out = {}
                 if "freq_mhz" in req:

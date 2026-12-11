@@ -77,6 +77,15 @@ class Config:
     tx_gain_db: float = 0.0
     tx_timeout_s: float = 170.0
     tx_guard_ms: float = 300.0
+    # the transmit queue: messages from the mesh wait their turn while the channel is busy
+    tx_queue_max: int = 10          # messages waiting (the one on the air not counted); 0 = no queue
+    tx_queue_wait_s: float = 120.0  # a message that hasn't gone out this long after it was spoken is dropped
+    tx_queue_gap_ms: float = 800.0  # unkeyed gap between queued messages (lets radio users answer)
+    tx_clear_ms: float = 500.0      # how long the channel must be quiet after the radio receives
+    tx_verify: bool = True          # ask the radio once per transmission whether it really keyed up
+    tx_retries: int = 3             # transmissions the radio refused are tried again this many times
+    tx_retry_s: float = 5.0
+    tx_notify: str = "all"          # notices to the sender: all (queued, sent late, failed), failed, off
     # web controller and TNC
     web_listen: str = "0.0.0.0:8080"
     web_password: str = ""
@@ -134,6 +143,19 @@ class Config:
                           ("tx_timeout_s", "TX_TIMEOUT_S"), ("tx_guard_ms", "TX_GUARD_MS")]:
             setattr(c, attr, _float(key, getattr(c, attr)))
         c.rx_bitrate = int(_float("RX_BITRATE", c.rx_bitrate))
+        for attr, key in [("tx_queue_wait_s", "TX_QUEUE_WAIT_S"), ("tx_queue_gap_ms", "TX_QUEUE_GAP_MS"),
+                          ("tx_clear_ms", "TX_CLEAR_MS"), ("tx_retry_s", "TX_RETRY_S")]:
+            setattr(c, attr, _float(key, getattr(c, attr)))
+        c.tx_queue_max = max(0, int(_float("TX_QUEUE_MAX", c.tx_queue_max)))
+        c.tx_retries = max(0, int(_float("TX_RETRIES", c.tx_retries)))
+        c.tx_verify = _bool("TX_VERIFY", c.tx_verify)
+        c.tx_notify = _env("TX_NOTIFY", c.tx_notify).lower()
+        if c.tx_notify in ("true", "yes", "on", "1"):
+            c.tx_notify = "all"
+        if c.tx_notify in ("false", "no", "none", "0"):
+            c.tx_notify = "off"
+        if c.tx_notify not in ("all", "failed", "off"):
+            raise SystemExit(f"TX_NOTIFY: {c.tx_notify!r}: use all, failed or off")
         from .web import DEFAULT_ALLOW
         c.web_listen = _env("WEB_LISTEN", c.web_listen)
         if c.web_listen.isdigit():

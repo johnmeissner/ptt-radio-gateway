@@ -78,7 +78,8 @@ file limit it to the radio's serial ports and `/dev/ppp`.
 ## Behavior
 
 - **Mesh → radio:**
-  - Voice in the talkgroup is mixed and resampled to 8 kHz, then sent with keyup.
+  - Voice in the talkgroup is resampled to 8 kHz and sent with keyup, one message at a time in
+    the order they were spoken (see [Transmit queue](#transmit-queue)).
   - Before the first word, `TX_LEAD_MS` of keyed silence gives the DMR call time to set up;
     `TX_TAIL_MS` of keyed silence follows the last word.
   - `TX_TIMEOUT_S` (170 s) is the gateway's own time-out, under the radio's 180 s limit for host
@@ -89,12 +90,47 @@ file limit it to the radio's serial ports and `/dev/ppp`.
   - DMR callers are named from the radio's talker alias, contact name or ID (`CALLER_NAMES`,
     `CALLER_NAME_FORMAT`).
 - **Half duplex:**
-  - While the radio receives, mesh talkers aren't put on the air over the call (the log says so).
+  - While the radio receives, mesh talkers aren't put on the air over the call: their messages wait
+    in the transmit queue.
   - While the gateway transmits, and for `TX_GUARD_MS` after, the radio's receive is ignored.
-- **Recovery:** if the radio is unplugged or restarts, the gateway drops any call in progress and
-  reconnects (switching and DHCPing again as needed). The mesh side keeps running meanwhile.
+- **Recovery:** if the radio is unplugged or restarts, the gateway drops any radio call in progress
+  (a mesh message on the air goes back to the head of the transmit queue) and reconnects (switching and DHCPing again as needed). The mesh side keeps running meanwhile.
 - **Private calls and messages:** private calls to the gateway go on the radio only with
   `ALLOW_PRIVATE_CALLS=true`. Text messages to the gateway are logged.
+
+## Transmit queue
+
+Messages from the mesh are never mixed or thrown away because the channel is busy. Each one is kept
+(as its Opus audio, a few kB) and goes out on the radio when it can:
+
+- **One at a time, in order.** Two people talking at once go out one after the other, with
+  `TX_QUEUE_GAP_MS` (800 ms) unkeyed between them so radio users can answer.
+- **Busy channel.** While the radio receives, and for `TX_CLEAR_MS` (500 ms) after, nothing is
+  keyed. A message spoken meanwhile waits and goes out once the channel is clear.
+- **The radio refused.** Once per transmission, 0.6 s after keying, the gateway asks the radio
+  whether it really went on the air (one debug-link request; `TX_VERIFY=false` turns it off). If it
+  refused (busy channel lock-out on a DMR slot, TX inhibit, no DMR ID, a receive-only channel...),
+  the gateway unkeys and tries the message again after `TX_RETRY_S` (5 s), up to `TX_RETRIES` (3)
+  more times.
+- **Radio not connected.** Messages wait for it to come back.
+- **Limits.** At most `TX_QUEUE_MAX` (10) messages wait; one that hasn't gone out within
+  `TX_QUEUE_WAIT_S` (120 s) is dropped. `TX_QUEUE_MAX=0` turns the queue off (a message that can't
+  go out at once is dropped).
+
+**The talker is told.** The gateway sends the app that spoke a private message:
+
+| When | App shows |
+| --- | --- |
+| The message has to wait (when the talker lets go of PTT) | "The channel is busy: your message (4 s) is queued (#1)…", quietly |
+| A queued message went out | "Your queued message went out on the radio (12 s after you spoke)", quietly |
+| It didn't go out: queue full, waited too long, the radio kept refusing, cleared, hotspot mode, mesh → radio switched off | "Not transmitted on the radio: …" as a notice (chime and notification) |
+| Cut off by `TX_TIMEOUT_S` | "Cut off on the radio after 170 s…" as a notice |
+
+`TX_NOTIFY=failed` sends only the last two; `TX_NOTIFY=off` none. Apps from v1.0.13 show the quiet
+ones as a short status line; older apps show every one as a private message from the gateway.
+
+The dashboard's Gateway card lists the queue (on air, waiting, why) with counters, and has
+**Clear queue** (each sender is told).
 
 ## MMDVM hotspot mode
 

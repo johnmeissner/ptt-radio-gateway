@@ -28,6 +28,7 @@ table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:5px 6px;
 iframe{width:100%;height:760px;border:1px solid var(--line);border-radius:10px;background:#000}
 #cplist tr{cursor:pointer}#cplist tr:hover td{background:#1f252d}#cplist tr.cur td{background:#14304f}
 .zb.on{background:var(--acc);border-color:var(--acc);color:#fff}
+table.q{margin-top:6px;font-size:13px}table.q td{padding:2px 8px 2px 0}table.q .mute{color:var(--mute)}
 .msg{color:var(--warn);font-size:12px;margin-top:6px;min-height:1em}
 </style></head><body>
 <header><h1 id="title">Radio gateway</h1><span class="pill" id="ver"></span><a href="/logout">Sign out</a></header>
@@ -40,8 +41,11 @@ iframe{width:100%;height:760px;border:1px solid var(--line);border-radius:10px;b
     <dt>Radio link</dt><dd id="link">–</dd>
     <dt>Now</dt><dd id="now"><span class="pill">idle</span></dd>
     <dt>Last mesh talker</dt><dd id="last">–</dd>
+    <dt>TX queue</dt><dd id="txq">–</dd>
   </dl>
+  <table class="q" id="qtab" hidden><tbody id="qrows"></tbody></table>
   <div class="row">
+    <button class="btn" id="qclear" hidden>Clear queue</button>
     <label class="switch"><input type="checkbox" id="btx"> Mesh → radio</label>
     <label class="switch"><input type="checkbox" id="brx"> Radio → mesh</label>
   </div>
@@ -184,6 +188,7 @@ async function dmrPoll(){try{const r=await fetch('/gateway/api/radio');showDmr(a
 async function rig(b){try{await api('/gateway/api/rig',b);flash('rigmsg','')}catch(e){flash('rigmsg',e.message)}}
 function setFreq(){const v=parseFloat($('fset').value);if(v>0)rig({freq_mhz:v})}
 async function tncSend(){const t=$('tsend').value.trim();if(!t)return;try{await api('/gateway/api/tnc',{send:t});$('tsend').value='';flash('tncmsg','')}catch(e){flash('tncmsg',e.message)}}
+$('qclear').onclick=()=>{if(confirm('Drop every message waiting to go out on the radio? Each sender is told.'))api('/gateway/api/queue',{clear:true}).then(poll).catch(e=>alert(e.message))};
 $('btx').onchange=()=>api('/gateway/api/bridge',{tx:$('btx').checked}).catch(e=>alert(e.message));
 $('brx').onchange=()=>api('/gateway/api/bridge',{rx:$('brx').checked}).catch(e=>alert(e.message));
 $('tncen').onchange=()=>api('/gateway/api/tnc',{enabled:$('tncen').checked}).catch(e=>alert(e.message));
@@ -199,6 +204,11 @@ async function poll(){
   $('link').innerHTML=r.state==='up'?`<span class="pill on">up</span> ${esc(r.address)}${r.interface?' on '+esc(r.interface):''}`:`<span class="pill warn">${esc(r.state)}</span> ${esc(r.detail)}`;
   $('now').innerHTML=(r.hotspot&&r.hotspot.active)?'<span class="pill warn">MMDVM hotspot</span> radio busy with a hotspot program':r.transmitting?`<span class="pill tx">TX</span> ${esc(r.talker)}`:r.receiving?`<span class="pill rx">RX</span> ${esc(r.talker)}`:'<span class="pill">idle</span>';
   $('last').textContent=g.last_mesh_talker||'–';
+  const q=r.tx_queue||[],st=r.tx_stats||{},waiting=q.filter(m=>m.state==='waiting');
+  $('txq').innerHTML=(waiting.length?`<span class="pill warn">${waiting.length} waiting</span> ${esc(r.tx_blocked||'')}`:'<span class="pill">empty</span>')+
+    ` <span style="color:var(--mute)">${st.sent||0} sent${st.sent_late?' ('+st.sent_late+' after waiting)':''} · ${st.failed||0} not sent${st.retried?' · '+st.retried+' refused by the radio':''}</span>`;
+  $('qtab').hidden=!q.length;$('qclear').hidden=!q.length;
+  $('qrows').innerHTML=q.map(m=>`<tr><td>${m.state==='on air'?'<span class="pill tx">on air</span>':'<span class="pill">#'+(waiting.indexOf(m)+1)+'</span>'}</td><td>${esc(m.name)}</td><td>${m.seconds.toFixed(1)} s${m.talking?' (talking)':''}</td><td class="mute">${m.state==='waiting'?'waiting '+m.waiting_s+' s'+(m.reason?' · '+esc(m.reason):''):''}</td></tr>`).join('');
   if(document.activeElement!==$('btx'))$('btx').checked=s.bridge.tx;if(document.activeElement!==$('brx'))$('brx').checked=s.bridge.rx;
   const k=s.rig;
   if(k.ok){$('freq').textContent=mhz(k.freq_hz);$('mode').textContent=k.mode+(k.passband?' '+(k.passband/1000)+' kHz':'');
